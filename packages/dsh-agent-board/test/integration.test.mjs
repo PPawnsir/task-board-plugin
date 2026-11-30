@@ -9,6 +9,8 @@
 //   冲突三时刻（s/t/u，task-mvonytz3）：仲裁扩权入锁（extraTouches 落账→锁集生效→撞锁预检→resolved 释放）/
 //   计划闸口双查（越界无锁=原文案 / 撞锁=点名持锁卡 / 兼有=合并 / 无 touches 卡撞锁也现形）/
 //   等锁自动复工（hold 撞锁落 waitingLock → 持锁卡 resolved 自动解冻重派；手动解冻优先；非冲突 hold 不受影响）
+//   目录glob计划零误报 + 27 项扩权原子全落（s2，task-mx3p5zum）：a/**/*.py 直接/嵌套子文件全合规 +
+//   expandTouches 27 项无静默截断 + 可观测字段
 // 九场景全部跑在「真实 index.mjs apply(mockCtx)」上（卡1 harness），不改生产代码；
 // 每用例独立 mockCtx + 独立临时 HOME，互不污染（HOME env 是进程级，顶层用例默认串行，严禁并行）。
 //
@@ -1176,6 +1178,51 @@ test('集成s·仲裁扩权入锁：落账→锁集生效（他卡被挡）→�
     assert.equal(rep2.ok, true)
     await env.clock.advance(50)
     await env.waitFor(function () { var x = env.task('task-s3'); return x && x.status === 'in-progress' ? x : null }, 's2 resolved → s3 放行', W)
+  } finally { await env.cleanup() }
+})
+
+// ===== 场景 s2：计划闸目录 glob 误判 + 仲裁扩权 27 项原子登记（task-mx3p5zum，n-mx37jvre3sqy 实证）=====
+// 两半病根各自复刻（全链路真实 index.mjs apply）：
+//   ① touches 声明 '.../**/*.py'（目录 glob+扩展名）时，27 个目录内 .py 计划文件全被误判越界
+//     （dirLockPrefix 只认 '/**' 结尾、isStarDot 只认无 '/' 的 '*.ext'，五分支全漏）——现共享 glob
+//     匹配后零越界；真越界（后缀/目录外）照报。
+//   ② 仲裁 expandTouches 27 项只落前 20（`length < 20` 静默截断）、余 7 项丢失且无回显——现配额
+//     （200）内原子全量登记 + expandAdded/expandSkipped/expandDropped/expandRemaining 可观测回显。
+test('集成s2·目录glob计划零误报 + 27 项扩权原子全落（无静默截断）+ 可观测字段', async () => {
+  var env = createMockCtx()
+  var W = 15000
+  try {
+    plugin.apply(env.ctx)
+    // ① 计划闸目录 glob：实证原始声明形（n-mx37jvre3sqy 看板卡 task-mx37aw5f 的 touches）
+    await createTask(env, 'task-v1', { pipeline: 'work', touches: ['packages/dbgpt-serve/src/dbgpt_serve/ontology/**/*.py'] })
+    await env.clock.advance(50)
+    await env.waitFor(function () { var x = env.task('task-v1'); return x && x.status === 'in-progress' && x.claimedBy ? x : null }, 'v1 落卡 in-progress', W)
+    // 27 个计划文件：1 个直接子文件 + 26 个嵌套子目录文件（实证形态：27 个 Python 文件全误判）
+    var py27 = ['packages/dbgpt-serve/src/dbgpt_serve/ontology/x.py']
+    for (var i = 1; i <= 26; i++) py27.push('packages/dbgpt-serve/src/dbgpt_serve/ontology/mod' + i + '/m' + i + '.py')
+    var gate = await env.tools.get('board_report').execute({ taskId: 'task-v1', kind: 'progress', question: '计划改动：\n' + py27.join('\n') })
+    assert.equal(gate.ok, true)
+    assert.deepEqual(gate.planGate, { files: 27, outside: [] }, '27 个目录内 .py 计划全合规零越界（旧版全量误报）')
+    assert.ok(!('warning' in gate), '全合规零 warning')
+    // 反例同报：后缀不符 / 目录外 → 照报（glob 放开不闪成全放行）
+    var gate2 = await env.tools.get('board_report').execute({ taskId: 'task-v1', kind: 'progress', question: '计划改动：\npackages/dbgpt-serve/src/dbgpt_serve/ontology/x.py\npackages/dbgpt-serve/src/dbgpt_serve/ontology/x.ts\ndocs/x.py' })
+    assert.equal(gate2.ok, true)
+    assert.deepEqual(gate2.planGate.outside, ['packages/dbgpt-serve/src/dbgpt_serve/ontology/x.ts', 'docs/x.py'], '不同后缀/别目录仍 outside')
+    // ② 仲裁扩权 27 项原子全落：escalate → task_arbitrate 一次带 27 个具体文件
+    await env.tools.get('board_report').execute({ taskId: 'task-v1', kind: 'escalate', question: '需扩 27 个文件，是否放行？' })
+    var exp27 = []
+    for (var j = 1; j <= 27; j++) exp27.push('packages/dbgpt-serve/src/dbgpt_serve/ontology/extra/e' + (j < 10 ? '0' + j : j) + '.py')
+    var arb = await env.tools.get('task_arbitrate').execute({ taskId: 'task-v1', answer: '27 项全放行', expandTouches: exp27 })
+    assert.equal(arb.ok, true)
+    assert.equal(arb.extraTouches.length, 27, '返回体回显 27 项（旧版静默截断到 20）')
+    assert.deepEqual(arb.expandAdded, exp27, 'added=27 项全量')
+    assert.deepEqual(arb.expandSkipped, [])
+    assert.equal(arb.expandDropped, 0)
+    assert.equal(arb.expandRemaining, 200 - 27, '配额余量可观测')
+    var tv1 = env.task('task-v1')
+    assert.deepEqual(tv1.extraTouches, exp27, '卡上 extraTouches 27 项一项不少')
+    assert.ok(tv1.history.some(function (h) { return /裁决扩权登记：extraTouches 并入 27 项/.test(h.note || '') }), 'history 留痕 27 项')
+    assert.deepEqual(tv1.touches, ['packages/dbgpt-serve/src/dbgpt_serve/ontology/**/*.py'], 'touches 审计原值不动')
   } finally { await env.cleanup() }
 })
 

@@ -1046,6 +1046,9 @@ export function createDispatch(ctx, state, deps) {
       } else if (role === 'decomposer') promptText = buildDecomposerPrompt(t, pack, t.decomposePlan)
       else promptText = role === 'worker' ? buildWorkerPrompt(t, pack, cfg(dsnap).feedbackEnabled) : buildVerifierPrompt(t, pack, cfg(dsnap).verifyUserGuide)
       var req = { label: role + ':' + t.id, prompt: [{ type: 'text', text: promptText }], parent: parent, signal: makeSignal() }
+      // 任务级 cwd/worktree（task-mx3p7r74）：只给 Worker/Verifier 显式落子代理目录；
+      // 未指定时绝不补键，旧 spawn 请求与父目录继承语义逐字不变。activationRequestOf 已双路透传。
+      if ((role === 'worker' || role === 'verifier') && typeof t.cwd === 'string' && t.cwd) req.cwd = t.cwd
       // ===== Verifier 验收员加餐（task-muy3gm03）：persona + toolFilter 只挂 verifier =====
       // ① persona = 固定验收员人设（scoped deployment:persona-prefix 影子段，只覆盖该子代理）；
       // ② toolFilter = 保守收窄（deny web_fetch/web_search：验收以本地实证为准不需联网，其余工具

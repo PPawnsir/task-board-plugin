@@ -42,6 +42,20 @@ export function normTouch(s) {
   while (v.length > 1 && v.charAt(v.length - 1) === '/') v = v.slice(0, -1)
   return v
 }
+// 任务级 cwd/worktree 的纯字符串归一（task-mx3p7r74）：不碰磁盘，存在性/目录校验由 RPC 写入层完成。
+// 空值=未指定（沿用父会话目录）；非空必须是绝对路径。Windows 盘符/UNC 与 POSIX 均识别，
+// 归一化只消除路径噪声，不做 realpath（符号链接与 worktree 身份仍由首写前 git 门禁核对）。
+export function normalizeTaskCwd(raw) {
+  if (raw === undefined || raw === null) return { cwd: '' }
+  if (typeof raw !== 'string') return { error: 'cwd 必须为绝对目录路径字符串（空串=未指定）' }
+  var v = raw.trim()
+  if (!v) return { cwd: '' }
+  var windows = /^[A-Za-z]:[\\/]/.test(v) || v.slice(0, 2) === '\\\\'
+  var absolute = windows ? path.win32.isAbsolute(v) : (path.posix.isAbsolute(v) || (process.platform === 'win32' && path.win32.isAbsolute(v)))
+  if (!absolute) return { error: 'cwd 必须为已存在目录的绝对路径（支持 Windows/UNC/POSIX）；收到: ' + v.slice(0, 200) }
+  var cwd = windows || (process.platform === 'win32' && !path.posix.isAbsolute(v)) ? path.win32.normalize(v) : path.posix.normalize(v)
+  return { cwd: cwd }
+}
 function baseOf(p) { var i = p.lastIndexOf('/'); return i < 0 ? p : p.slice(i + 1) }
 function isStarDot(p) { return p.length > 2 && p.indexOf('*') === 0 && p.charAt(1) === '.' && p.indexOf('/') < 0 }
 function dirLockPrefix(p) { return p.length > 3 && p.slice(-3) === '/**' ? p.slice(0, -2) : '' }
@@ -60,6 +74,38 @@ function dirLockCovers(pfx, f) {
     if (segs[i] !== fs[i]) return false
   }
   return true
+}
+// glob→RegExp 共享匹配助手（task-mx3p5zum，n-mx37jvre3sqy 实证）：touches 声明 'a/**/*.py' 这类
+// 「目录 glob+扩展名」形态时，dirLockPrefix（只认 '/**' 结尾目录锁）与 isStarDot（只认无 '/' 的
+// '*.ext'）双双不中，touchCovers 五分支全漏——计划闸把该目录下 27 个 Python 文件全量误判越界。
+// 零依赖逐段编译，只放开明确 glob 形态（不引入通用 glob 展开）：
+//   · '**' 整段：中段=零或多段完整目录段；尾段=任意深度后代（'a/.+'，不盖目录本体——与
+//     dirLockCovers 无星字面量语义逐字对齐）；独段 '**'=整树（isTreeGlob 同口径）。
+//   · 整段恰为 '*'：恰好一段非空目录（与 dirLockCovers 单星段语义对齐）。
+//   · 段内 '*'：零或多个非 '/' 字符（'*.py' 段内星对齐 isStarDot 零字符前缀口径）；其余字符
+//     （含 '?'）逐字转义当字面量。pattern 无 '*' 时 globCovers 前置短路，纯路径零影响。
+function globToRegExp(p) {
+  var segs = p.split('/'), re = ''
+  for (var i = 0; i < segs.length; i++) {
+    if (segs[i] === '**') { re += (i === segs.length - 1) ? (i === 0 ? '.*' : '.+') : '(?:[^/]+/)*'; continue }
+    var body = ''
+    if (segs[i] === '*') body = '[^/]+'
+    else for (var k = 0; k < segs[i].length; k++) {
+      var c = segs[i].charAt(k)
+      body += c === '*' ? '[^/]*' : ('.+?^${}()|[]\\'.indexOf(c) >= 0 ? '\\' + c : c)
+    }
+    re += body + (i === segs.length - 1 ? '' : '/')
+  }
+  return new RegExp('^' + re + '$')
+}
+// 共享 glob 单向匹配（task-mx3p5zum）：pattern 含 '*' 才启用（无 glob 路径不进，既有分支逐字
+// 不动）；只把 file 当字面串匹配——file 侧含 '*' 也不反向展开（计划侧比声明宽不算覆盖，touchCovers
+// 单向语义由本函数结构性保证：具体 pattern 恒 false）。锁侧（matchOne/patOverlap）不接入本助手
+// ——锁冲突语义保守不回退（task-mws9lmos 红线：锁按字面量比对，零变化）。
+export function globCovers(pattern, file) {
+  var p = normTouch(pattern), f = normTouch(file)
+  if (!p || !f || p.indexOf('*') < 0) return false
+  return globToRegExp(p).test(f)
 }
 function matchOne(pattern, subject) {
   var p = normTouch(pattern), s = normTouch(subject)
@@ -325,6 +371,12 @@ export function touchCovers(pattern, file) {
   var pfx = dirLockPrefix(p); if (pfx && dirLockCovers(pfx, f)) return true
   // 通配扩展名：'*.ext' 覆盖以该扩展名结尾的具体文件（f 也是 '*.ext' 时上面已判完全相等）
   if (isStarDot(p)) return f.length > p.length - 1 && f.slice(-(p.length - 1)) === p.slice(1)
+  // glob→RegExp 兜底（task-mx3p5zum）：目录锁（'/**' 结尾，分支 3 已判）与 '*.ext'（分支 4）之外
+  // 的明确 glob 形态——'a/**/*.py'（目录 glob+扩展名，n-mx37jvre3sqy 27 文件误报实证）、'a/*.py'、
+  // 'a/*/b.py'、'**'、'**/*.py'——走共享 globCovers。单向（只展开 pattern 侧：具体 pattern 不进、
+  // file 侧含 '*' 只当字面串）；'a/**' 不盖目录本体等语义与 dirLockCovers 逐字对齐。无 '*' 纯
+  // 路径不进本分支，既有五分支逐字未动。
+  if (globCovers(p, f)) return true
   // 任一侧含 '/' 走目录链判定（与 matchOne 同口径）：p 是 f 的父目录链（'lib'、'src/lib' 都覆盖
   // 'src/lib/core.mjs' 形态的后代文件）；只此一个方向——f 是 p 的父级不算（方向敏感）
   if (p.indexOf('/') >= 0 || f.indexOf('/') >= 0) return f.indexOf(p + '/') === 0
@@ -1332,6 +1384,8 @@ export function buildWorkerPrompt(t, pack, feedbackEnabled) {
   var notes = histNotes(t)
   var msgs = buildMessages(t)
   var p = '你是一个一次性任务执行 Worker。完成下面这个任务，完成后本会话即销毁。\n\ntaskId: ' + t.id + '\n任务: ' + t.title + '\n描述: ' + (t.description || '')
+  // 显式 cwd/worktree 是机器派发契约的一部分，不再只靠 contextNotes 的自然语言路径提醒。
+  if (typeof t.cwd === 'string' && t.cwd) p += '\n本卡工作目录（cwd/worktree）= ' + t.cwd + '\n工作目录硬门禁：所有命令、写盘与硬性验收脚本均须以此目录为 cwd。首次写文件/修改前必须在该目录运行 git rev-parse --show-toplevel 与 git rev-parse --abbrev-ref HEAD，核对仓库顶层目录与本卡 cwd 一致，并核对当前分支符合任务描述/主窗口指定分支；任一不一致或命令失败，立即 board_report（kind=escalate, taskId=' + t.id + '，question 写明预期/实际目录与分支），禁止动笔。任务未指定预期分支时，也要把实际分支写入进展记录供主窗口核对。'
   if (t.context && t.context.instructions) p += '\n指引: ' + t.context.instructions
   if (t.acceptance) p += '\n硬性验收脚本: ' + t.acceptance + '\n（必须实际运行该命令并在自测情况中粘贴真实输出；未通过不得上报完成）'
   if (notes) p += '\n\n该任务的过程记录（歧义上报/主窗口裁决/驳回/干预，请务必遵循最新裁决方向）：\n' + notes
@@ -1403,6 +1457,8 @@ export function buildVerifierPrompt(t, pack, userGuide) {
   var notes = histNotes(t)
   var msgs = buildMessages(t)
   var p = '你是一个一次性任务审核 Verifier。审查下面这个任务的完成质量，给出结论后本会话即销毁。\n\ntaskId: ' + t.id + '\n任务: ' + t.title + '\n描述: ' + (t.description || '').slice(0, 500)
+  // Verifier 同目录复跑：目录/分支不符属于验收环境失配，必须驳回升级给主窗口，不得在原工作区代跑。
+  if (typeof t.cwd === 'string' && t.cwd) p += '\n本卡工作目录（cwd/worktree）= ' + t.cwd + '\n验收目录硬门禁：所有核对与硬性验收脚本必须以此目录为 cwd 独立复跑，禁止在父会话/原工作区代跑。先运行 git rev-parse --show-toplevel 与 git rev-parse --abbrev-ref HEAD，核对顶层目录与本卡 cwd 一致、当前分支符合任务要求；任一不一致或命令失败即 escalation：用 board_verdict（verdict=rejected）写明预期/实际目录与分支，交主窗口处理，禁止验收通过。'
   p += '\n完成说明: ' + (t.resolution || '(无)')
   p += '\n交付物: ' + (t.deliverable ? ('开发描述: ' + (t.deliverable.summary || '') + '\n改动清单: ' + (t.deliverable.changes || '') + '\n自测情况: ' + (t.deliverable.selfTest || '') + (t.deliverable.diff ? '\nWorker 变更 diff 概要（git diff --stat 等，作为改动范围核对的第材料）:\n' + t.deliverable.diff : '')) : '(无)').slice(0, 4000)
   if (t.context && t.context.instructions) p += '\n指引: ' + t.context.instructions

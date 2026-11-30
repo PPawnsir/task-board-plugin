@@ -1852,6 +1852,64 @@ test('planOutsideTouches: 中段单星目录锁声明——实路径零越界（
   assert.deepEqual(core.planOutsideTouches(touches, ['web/src/lib/x.ts']), ['web/src/lib/x.ts'], 'features 外真越界照报')
 })
 
+// ===== 目录 glob 共享匹配（task-mx3p5zum，n-mx37jvre3sqy 实证）=====
+// 病根：touches 声明 'a/**/*.py' 这类「目录 glob+扩展名」形态——dirLockPrefix 只认 '/**' 结尾
+// 目录锁、isStarDot 只认无 '/' 的 '*.ext'，五分支全漏：27 个目录内 .py 计划文件全量误判越界，
+// 逼 Worker 走 escalate。现共享 globCovers（glob→RegExp）兜底放行明确 glob 形态。
+test('touchCovers: 目录 glob a/**/*.py——直接子文件与嵌套/多级后代全合规（task-mx3p5zum）', () => {
+  // 实证复刻（原始卡声明形）：直接子文件 a/x.py + 嵌套 a/b/x.py + 多级深层后代
+  const g = 'packages/dbgpt-serve/src/dbgpt_serve/ontology/**/*.py'
+  assert.equal(core.touchCovers(g, 'packages/dbgpt-serve/src/dbgpt_serve/ontology/x.py'), true, '直接子文件')
+  assert.equal(core.touchCovers(g, 'packages/dbgpt-serve/src/dbgpt_serve/ontology/sub/y.py'), true, '嵌套子目录')
+  assert.equal(core.touchCovers(g, 'packages/dbgpt-serve/src/dbgpt_serve/ontology/a/b/c/d.py'), true, '多级深层后代')
+  // 简式同款
+  assert.equal(core.touchCovers('a/**/*.py', 'a/x.py'), true, '简式：直接子文件 a/x.py')
+  assert.equal(core.touchCovers('a/**/*.py', 'a/b/x.py'), true, '简式：嵌套 a/b/x.py')
+  assert.equal(core.touchCovers('a/**/*.py', 'a/b/c/x.py'), true, '简式：多级 a/b/c/x.py')
+  // 负例：不同后缀 / 近后缀 / 别目录 / 前缀撞名目录——仍 outside
+  assert.equal(core.touchCovers('a/**/*.py', 'a/x.mjs'), false, '不同后缀不误盖')
+  assert.equal(core.touchCovers('a/**/*.py', 'a/x.pyi'), false, '近后缀不误盖（.pyi ≠ .py）')
+  assert.equal(core.touchCovers('a/**/*.py', 'b/x.py'), false, '别目录仍 outside')
+  assert.equal(core.touchCovers('a/**/*.py', 'ab/x.py'), false, '前缀撞名目录不误盖（ab ≠ a）')
+  // 单向语义（红线，与 L1783-1785 方向敏感反例同款）：具体文件不覆盖宽 glob、
+  // 计划侧含 '*' 也只当字面串不反向展开
+  assert.equal(core.touchCovers('a/x.py', 'a/**/*.py'), false, '方向敏感：具体文件不盖宽 glob')
+  assert.equal(core.touchCovers('a/x.py', 'a/x.py'), true, 'glob 声明下精确同名文件仍逐字命中')
+  // planOutsideTouches 复刻 27 文件场景：全合规零越界；真越界照报
+  const files = ['packages/dbgpt-serve/src/dbgpt_serve/ontology/x.py']
+  for (let i = 1; i <= 26; i++) files.push('packages/dbgpt-serve/src/dbgpt_serve/ontology/mod' + i + '/m' + i + '.py')
+  assert.equal(files.length, 27)
+  assert.deepEqual(core.planOutsideTouches([g], files), [], '27 个目录内 .py 全合规零越界（旧版全误报）')
+  assert.deepEqual(
+    core.planOutsideTouches([g], files.concat(['packages/dbgpt-serve/src/dbgpt_serve/ontology/x.ts', 'docs/x.py'])),
+    ['packages/dbgpt-serve/src/dbgpt_serve/ontology/x.ts', 'docs/x.py'],
+    '后缀/目录外真越界照报（不因 glob 放开闪成全放行）')
+})
+
+test('globCovers: 共享 glob 匹配器形态矩阵 + 锁语义保守不回退红线（task-mx3p5zum）', () => {
+  // '**' 段语义：尾段=任意深度后代且不盖目录本体（与 dirLockCovers 字面量语义对齐）；独段=整树
+  //（isTreeGlob 同口径）；中段=零或多段完整目录段
+  assert.equal(core.globCovers('a/**', 'a/x/y'), true)
+  assert.equal(core.globCovers('a/**', 'a'), false, '目录本体不盖')
+  assert.equal(core.globCovers('**', 'any/deep/path.js'), true, '独段 ** = 整树')
+  assert.equal(core.globCovers('**/*.py', 'x.py'), true, '** 前缀可零段')
+  assert.equal(core.globCovers('**/*.py', 'a/b/x.py'), true, '** 前缀跨多段')
+  assert.equal(core.globCovers('**/*.py', 'a/b/x.js'), false, '后缀不符不匹配')
+  // 单星整段=恰好一段非空目录；段内 '*' =零或多个非 '/' 字符（皆不跨段）
+  assert.equal(core.globCovers('a/*/b.py', 'a/x/b.py'), true)
+  assert.equal(core.globCovers('a/*/b.py', 'a/x/y/b.py'), false, '单星不跨段')
+  assert.equal(core.globCovers('a/*.py', 'a/x.py'), true)
+  assert.equal(core.globCovers('a/*.py', 'a/x/y.py'), false, '段内星不跨段')
+  // 无 '*' 纯路径不进 glob 匹配（调用方既有分支负责）；'.' 逐字转义当字面量
+  assert.equal(core.globCovers('a/x.py', 'a/x.py'), false, '无 glob 路径恒 false（零影响红线）')
+  assert.equal(core.globCovers('a/**/*.py', 'a/x.pyy'), false, '点号字面量：不前缀匹配')
+  // 锁语义保守不回退（红线，task-mws9lmos 锁侧字面量比对现状逐字不动）：matchOne/patOverlap
+  // 不接入 glob 助手——目录 glob 在锁侧仍判不冲突（放宽锁判定属另行决策，本卡零越权）。
+  assert.equal(core.patOverlap('a/**/*.py', 'a/x.py'), false, '锁侧不展开目录 glob（保守不回退）')
+  assert.equal(core.patOverlap('**/*.js', 'src/a.js'), false, '既有 L1193 契约原样（锁侧不展开）')
+  assert.equal(core.patOverlap('web/src/features/*/api/**', 'web/src/features/modeling/api/ontology.ts'), false, '既有 L1838 红线原样')
+})
+
 test('planOutsideTouches: 反向判定——计划文件不被任何 touches 模式覆盖 = 越界', () => {
   const touches = ['lib/core.mjs', 'test/**', '*.test.mjs']
   assert.deepEqual(core.planOutsideTouches(touches, ['lib/core.mjs', 'test/x.mjs', 'lib/a.test.mjs']), []) // 全合规
@@ -2094,10 +2152,98 @@ test('扩权入锁接线（源码级）：core 三处读侧 + 仲裁登记点 + 
   assert.match(rpcSrc, /core\.planLockConflicts\(d, t\.id, planFiles\)/)  // 计划闸口双查第二查
   assert.match(rpcSrc, /禁止只在 answer 文字里放行/)            // 主窗口纪律同步（工具描述⑦）
   assert.match(rpcSrc, /if \(expandIn\) out\.extraTouches/)    // 无扩权时返回体形态逐字不变（字段不挂）
+  // 扩权原子登记（task-mx3p5zum）：旧 `t.extraTouches.length < 20` 静默截断必须绝迹；新配额闸
+  // MAX_EXTRA_TOUCHES=200（正常 touches 20 上限不动）+ 超限整批拒绝（部分成功禁止）。
+  assert.doesNotMatch(rpcSrc, /extraTouches\.length < 20/, '静默截断已根除')
+  assert.match(rpcSrc, /var MAX_EXTRA_TOUCHES = 200/, '扩权安全配额常量在位（正常 touches 上限 20 不受影响）')
+  assert.match(rpcSrc, /本批整体拒绝且卡保持 escalated/, '超限整体拒绝 + escalation 零改动（禁止部分成功）')
+  assert.match(rpcSrc, /out\.expandAdded = expandAdded/, '可观测字段 expandAdded')
+  assert.match(rpcSrc, /out\.expandSkipped = expandSkipped/, '可观测字段 expandSkipped')
+  assert.match(rpcSrc, /out\.expandRemaining = /, '可观测字段 expandRemaining')
   const dsp = readFileSync(new URL('../lib/dispatch.mjs', import.meta.url), 'utf8')
   assert.match(dsp, /等锁自动复工/)                              // poolCycle ①.5 扫描段
   assert.match(dsp, /core\.planLockConflicts\(d, wt0\.id, wt0\.waitingLock\.files\)/)
   assert.match(dsp, /锁已释放自动复工/)
+})
+
+// ===== 仲裁扩权原子登记（task-mx3p5zum，n-mx37jvre3sqy 实证）=====
+// 病根：expandTouches 27 项清单只登记前 20 项（`length < 20` 静默截断），余 7 项无任何回显地丢失；
+// 卡已回 pending 后第二次仲裁报 not escalated，扩权链卡死。现：配额内原子全量登记 + 超限整批拒绝
+//（禁止部分成功）+ expandAdded/expandSkipped/expandDropped/expandRemaining 可观测回显。
+test('仲裁扩权：27 项原子全量登记（无静默截断）+ 可观测字段 + 冲突预检覆盖末项 + 幂等补登语义', async () => {
+  // 27 个目录内 .py（实证形态复刻）+ 触发 escalate → task_arbitrate 一次全落
+  const py27 = []
+  py27.push('packages/dbgpt-serve/src/dbgpt_serve/ontology/x.py')
+  for (let i = 1; i <= 26; i++) py27.push('packages/dbgpt-serve/src/dbgpt_serve/ontology/mod' + i + '/m' + i + '.py')
+  const board = mkBoard([
+    mkTask({ id: 'task-mx3p', status: 'in-progress', claimedBy: 'tester', claimedAt: '2026-01-01T00:00:00Z', touches: ['lib/a.mjs'], escalation: { question: '27 个文件放行?', at: '2026-01-01T00:00:01Z' } }),
+    mkTask({ id: 'task-hold', status: 'in-progress', claimedBy: 'w1', claimedAt: '2026-01-01T00:00:00Z', touches: [py27[26]] }), // 持有末项（冲突预检覆盖验证）
+  ])
+  const h = mkRpcHandlers(board)
+  var arb = await h['resolve-escalation']({ taskId: 'task-mx3p', answer: '27 项全放行', expandTouches: py27 })
+  assert.equal(arb.ok, true)
+  assert.equal(arb.action, 'resume')
+  // 原子全量：27 项一项不少（旧版只落 20）；返回体回显与卡上字段一致
+  assert.equal(arb.extraTouches.length, 27, '27 项原子全落（无截断）')
+  assert.deepEqual(arb.extraTouches, py27)
+  assert.deepEqual(board.tasks.find(function (x) { return x.id === 'task-mx3p' }).extraTouches, py27, '卡上 extraTouches 27 项')
+  // 可观测字段：added 全量 / skipped 空 / dropped=0 / remaining=配额-27
+  assert.deepEqual(arb.expandAdded, py27)
+  assert.deepEqual(arb.expandSkipped, [])
+  assert.equal(arb.expandDropped, 0)
+  assert.equal(arb.expandRemaining, 200 - 27)
+  // 冲突预检覆盖末项（第 27 项正被 task-hold 持锁）：点名不阻断——证明预检跑的是全量清单
+  //（旧版截断后末项既不落账也不进预检，静默丢冲突警示）
+  assert.match(arb.conflictWarning, new RegExp('扩权冲突预检：⚔️ ' + py27[26].replace(/\./g, '\\.') + ' 正被 task-hold 持锁'), '预检点名末项持锁卡')
+  // 触发端（board_report）侧锁也认：第 27 项改写会被锁（幂等补登后不重复入账）
+  var arb2 = await h['resolve-escalation']({ taskId: 'task-mx3p', answer: '补登同批', expandTouches: py27.slice(0, 25) })
+  assert.equal(arb2.ok, false)
+  assert.equal(arb2.error, 'not escalated', '首次仲裁后卡已回 pending——幂等补登仍按原门禁拒（卡保持 escalated 才可续）')
+})
+
+test('仲裁扩权：去重跳过进 expandSkipped、无效/入参重复计 expandDropped；重复条目不双落', async () => {
+  const board = mkBoard([
+    mkTask({ id: 'task-d', status: 'in-progress', claimedBy: 'tester', claimedAt: '2026-01-01T00:00:00Z', touches: ['src/a.mjs'], extraTouches: ['src/b.mjs'], escalation: { question: 'q', at: '2026-01-01T00:00:01Z' } }),
+  ])
+  const h = mkRpcHandlers(board)
+  var arb = await h['resolve-escalation']({ taskId: 'task-d', answer: '放行', expandTouches: ['src/b.mjs', './src/c.mjs', 'src/c.mjs', 'src\\c.mjs', '', 'x.mjs', 42, 'src/c.mjs'] })
+  assert.equal(arb.ok, true)
+  // 归一去重后有效清单 = [src/b.mjs(已在卡), src/c.mjs, x.mjs]：b 跳过、c/x 新落
+  assert.deepEqual(arb.extraTouches, ['src/b.mjs', 'src/c.mjs', 'x.mjs'])
+  assert.deepEqual(arb.expandAdded, ['src/c.mjs', 'x.mjs'], '新增只有 c/x')
+  assert.deepEqual(arb.expandSkipped, ['src/b.mjs'], '已在卡上 → 跳过且回显（不算新增配额）')
+  assert.equal(arb.expandDropped, 5, '无效/入参重复过滤计数：3×src/c.mjs 重复 + 空串 + 非字符串 = 8-3=5 条')
+  assert.equal(arb.expandRemaining, 200 - 3)
+  // 无 he 卡持锁 → 无 conflictWarning（返回体形态不变）
+  assert.ok(!('conflictWarning' in arb))
+})
+
+test('仲裁扩权：超安全配额 200 条整批拒绝——零部分成功、卡保持 escalated、无任何落账副作用', async () => {
+  const many = []
+  for (let i = 1; i <= 201; i++) many.push('src/x' + i + '.py')
+  const t = mkTask({ id: 'task-q', status: 'in-progress', claimedBy: 'tester', claimedAt: '2026-01-01T00:00:00Z', touches: ['lib/a.mjs'], escalation: { question: 'q', at: '2026-01-01T00:00:01Z' } })
+  const board = mkBoard([t])
+  const h = mkRpcHandlers(board)
+  var arb = await h['resolve-escalation']({ taskId: 'task-q', answer: '放行 201 项', expandTouches: many })
+  assert.equal(arb.ok, false, '超限整批拒绝')
+  assert.match(arb.error, /超出 extraTouches 安全上限 200 条/)
+  assert.match(arb.error, /整体拒绝且卡保持 escalated/)
+  // 零副作用红线：escalation 原样在（可缩清单重仲）、extraTouches 未创建、history/messages 零追加、状态未动
+  assert.ok(t.escalation, '卡保持 escalated')
+  assert.equal(t.extraTouches, undefined, '无任何部分落账')
+  assert.equal(t.status, 'in-progress', '状态零改动')
+  const hist = (t.history || []).length, msg = (t.messages || []).length
+  var arb2 = await h['resolve-escalation']({ taskId: 'task-q', answer: '重试同批', expandTouches: many })
+  assert.equal(arb2.ok, false)
+  assert.equal((t.history || []).length, hist, '拒绝路径零 history 追加')
+  assert.equal((t.messages || []).length, msg, '拒绝路径零 messages 追加')
+  // 边界合法量仍整批可落：恰好 200 新增项 → ok（配额闸不误伤合法大清单）
+  const exact = []
+  for (let i = 1; i <= 200; i++) exact.push('src/y' + i + '.py')
+  var arb3 = await h['resolve-escalation']({ taskId: 'task-q', answer: '恰好 200 项', expandTouches: exact })
+  assert.equal(arb3.ok, true, '恰好 200 项整批全落（边界量合法）')
+  assert.equal(arb3.extraTouches.length, 200)
+  assert.equal(arb3.expandRemaining, 0)
 })
 
 test('README 双份同步记录 touches 锁随工作态口径（状态流转到 resolved 即释放）', () => {
