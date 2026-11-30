@@ -399,14 +399,16 @@
       // ===== 分区折叠状态（阶段2 详情页重构③④）===== 操作区/当前动作默认展开；系统记录/仲裁史/runs 默认折叠；
       // 高级操作默认折叠，但打开的卡存在活跃歧义（escalation 待裁决）时自动展开——仲裁表单收在该区，
       // 不能让待裁决的上报被折叠埋没。切卡（detailId 变化）重置回默认口径。
-      var _y = useState(function () { return { ops: true, act: true, sys: false, arb: false, runs: false, adv: !!(task && task.escalation) } }), folds = _y[0], setFolds = _y[1]
+      // （isEscalationVisible 门禁 task-mx2nn678：resolved/archived/cancelled 落定卡的历史歧义不算活跃，
+      //   不自动展开也不渲染仲裁表单——历史原文照常保留在系统记录/仲裁史分区。）
+      var _y = useState(function () { return { ops: true, act: true, sys: false, arb: false, runs: false, adv: !!(task && isEscalationVisible(task)) } }), folds = _y[0], setFolds = _y[1]
       useEffect(function () { function update() { setMode(state.boardMode) }; listeners.push(update); update(); return function () { var i = listeners.indexOf(update); if (i >= 0) listeners.splice(i, 1) } }, [])
       // 已阅落账（异常驱动审视①③）：打开命中且未阅的详情页即幂等 mark-reviewed——
       // host 幂等只写一次；本轮渲染仍按「未阅」展示审视摘要区（fetchTasks 回来前不闪退）。
       useEffect(function () { var t = getTask(state.detailId); if (t && t.reviewHint && t.reviewHint.score > 0 && !t.reviewedAt) { rpc('mark-reviewed', { taskId: t.id }).then(fetchTasks).catch(function () {}) } }, [state.detailId])
       // 切卡重置折叠态（默认口径不变）；歧义上报出现时自动展开高级操作区（tskb-escalation 仲裁表单在内）
-      useEffect(function () { var t = getTask(state.detailId); setFolds({ ops: true, act: true, sys: false, arb: false, runs: false, adv: !!(t && t.escalation) }) }, [state.detailId])
-      useEffect(function () { if (task && task.escalation) setFolds(function (f) { return f.adv ? f : Object.assign({}, f, { adv: true }) }) }, [state.detailId, (task && task.escalation && task.escalation.at) || ''])
+      useEffect(function () { var t = getTask(state.detailId); setFolds({ ops: true, act: true, sys: false, arb: false, runs: false, adv: !!(t && isEscalationVisible(t)) }) }, [state.detailId])
+      useEffect(function () { if (task && isEscalationVisible(task)) setFolds(function (f) { return f.adv ? f : Object.assign({}, f, { adv: true }) }) }, [state.detailId, (task && task.escalation && task.escalation.at) || ''])
       if (!task) { state.detailId = null; return React.createElement('div', { style: { padding: 20, color: C.text2 } }, '任务不存在') }
       function doAction(fn) { fn().then(fetchTasks).catch(function () {}) }
       // ===== 折叠交互（阶段2 ③④）===== toggleFold 切分区；openAdv 展开高级操作并滚到锚点
@@ -647,10 +649,11 @@
             canJump ? React.createElement('button', { onClick: jumpToAgent, style: { fontSize: 11, padding: '4px 12px', border: '1px solid ' + C.brand, borderRadius: 4, background: 'transparent', color: C.brand, cursor: 'pointer' } }, '→ 查看会话') : null)) : null,
         // ===== 高级操作区（阶段2 详情页重构④·默认折叠）：仲裁 / 干预 / 手动派发 / 跳转 / 编辑 =====
         // 低频强操作收进折叠区，解决详情页被系统区淹没的问题；操作区按生命周期列出的「编辑/干预」
-        // 按钮走 openAdv 展开本区并滚到对应锚点。活跃歧义（escalation）时本区自动展开——仲裁表单在内，
-        // 待裁决的上报不能被折叠埋没（hooks 失败「前往裁决」的锚点 tskb-escalation 也落在此区）。
+        // 按钮走 openAdv 展开本区并滚到对应锚点。活跃歧义（isEscalationVisible）时本区自动展开——仲裁表单在内，
+        // 待裁决的上报不能被折叠埋没（hooks 失败「前往裁决」的锚点 tskb-escalation 也落在此区）；
+        // 落定卡（resolved/archived/cancelled）的历史歧义不渲染表单（task-mx2nn678）。
         React.createElement(Section, { k: 'adv', title: '⚙ 高级操作', hint: '仲裁 · 干预 · 手动派发 · 跳转 · 编辑', open: folds.adv, onToggle: toggleFold },
-        task.escalation ? React.createElement('div', { id: 'tskb-escalation', style: { marginBottom: 8, padding: '8px 10px', border: '1px solid ' + C.err, borderRadius: 6, background: 'color-mix(in srgb, ' + C.err + ' 8%, transparent)' } },
+        isEscalationVisible(task) ? React.createElement('div', { id: 'tskb-escalation', style: { marginBottom: 8, padding: '8px 10px', border: '1px solid ' + C.err, borderRadius: 6, background: 'color-mix(in srgb, ' + C.err + ' 8%, transparent)' } },
           React.createElement('div', { style: { fontSize: 12, fontWeight: 700, color: C.err, marginBottom: 4, display: 'flex', alignItems: 'center', gap: 4 } }, ic('alert-triangle', 13), 'Worker 上报歧义 — 等待主窗口裁决'),
           React.createElement('div', { style: { fontSize: 11, color: C.text, marginBottom: 6, whiteSpace: 'pre-wrap', maxHeight: 160, overflowY: 'auto' } }, task.escalation.question),
           React.createElement('div', { style: { fontSize: 10, color: C.text2, marginBottom: 6 } }, '上报于 ' + ago(task.escalation.at) + ' · ' + (task.escalation.by || '')),

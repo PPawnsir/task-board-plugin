@@ -1222,11 +1222,14 @@ test('㉓方案F状态条·源码：唯一入口在位（独立按钮已移除�
   assert.equal((ksrc.match(/ctx\.effect\(/g) || []).length, 1, '不得新增裸 ctx.effect（regEffect 计数闸）')
 })
 
-test('㉔方案F boardStatusCounts 行为级：五计数归位/歧义跨状态计数/脏项防御/空板归零 + 产物同步', () => {
-  // 抽真函数跑（与 ②b cfgKnobsChanged / ⑱b rebuildEffItems 同手法）
+test('㉔方案F boardStatusCounts 行为级：五计数归位/歧义计数落定态过滤/脏项防御/空板归零 + 产物同步', () => {
+  // 抽真函数跑（与 ②b cfgKnobsChanged / ⑱b rebuildEffItems 同手法）；
+  // task-mx2nn678 起 esc 计数依赖共享谓词 isEscalationVisible（落定态过滤），提取窗须一并带上依赖
+  const escM = ksrc.match(/function isEscalationVisible\(t\) \{[\s\S]*?\n    \}/)
+  assert.ok(escM, '缺 isEscalationVisible 函数体（源码提取失败）')
   const fnM = ksrc.match(/function boardStatusCounts\(tasks\) \{[\s\S]*?\n    \}/)
   assert.ok(fnM, '缺 boardStatusCounts 函数体（源码提取失败）')
-  const boardStatusCounts = new Function(fnM[0] + '\nreturn boardStatusCounts')()
+  const boardStatusCounts = new Function(escM[0] + '\n' + fnM[0] + '\nreturn boardStatusCounts')()
   // 空板/无任务：五计数全零（无活跃 → 静态入口口径）
   assert.deepEqual(boardStatusCounts([]), { run: 0, pend: 0, verify: 0, esc: 0, block: 0 }, '空板五计数应全零')
   assert.deepEqual(boardStatusCounts(null), { run: 0, pend: 0, verify: 0, esc: 0, block: 0 }, 'null 防御不炸')
@@ -1239,9 +1242,11 @@ test('㉔方案F boardStatusCounts 行为级：五计数归位/歧义跨状态�
     mk({ status: 'verifying' }), mk({ status: 'blocked' }),
   ])
   assert.deepEqual(counts, { run: 2, pend: 3, verify: 1, esc: 0, block: 1 }, '五计数逐项归位')
-  // 歧义跨状态计数（与按钮 esc 徽章同口径：t.escalation 与 status 无关，resolved 卡上的歧义照计）
-  assert.equal(boardStatusCounts([mk({ status: 'resolved', escalation: { question: 'q' } })]).esc, 1, 'resolved 卡上的歧义仍计数（与按钮徽章同口径）')
-  assert.equal(boardStatusCounts([mk({ escalation: { question: 'q' } }), mk({ escalation: 1 })]).esc, 2, '多歧义累加')
+  // 歧义计数落定态过滤（task-mx2nn678，反馈 n-mx2nmlyw8ehx）：resolved/archived/cancelled 落定卡的
+  // escalation 历史字段不计入活跃歧义（不触发状态条红态）；非落定卡（mk 缺省 pending）照常计——多歧义累加口径不变
+  assert.equal(boardStatusCounts([mk({ status: 'resolved', escalation: { question: 'q' } })]).esc, 0, 'resolved 落定卡的歧义不再计数（历史字段保留，活跃提示隐藏）')
+  assert.equal(boardStatusCounts([mk({ status: 'archived', escalation: { question: 'q' } }), mk({ status: 'cancelled', escalation: { question: 'q' } })]).esc, 0, 'archived/cancelled 落定卡的歧义同样不计数')
+  assert.equal(boardStatusCounts([mk({ escalation: { question: 'q' } }), mk({ escalation: 1 })]).esc, 2, '多歧义累加（非落定卡照常计数）')
   // 歧义+阻塞并存：计数各自独立（红黄优先级在渲染层 alertColor，数据层不合并）
   const both = boardStatusCounts([mk({ status: 'blocked', escalation: { question: 'q' } })])
   assert.deepEqual(both, { run: 0, pend: 0, verify: 0, esc: 1, block: 1 }, '歧义与阻塞并存时两计数独立')
@@ -1340,9 +1345,10 @@ test('㉗UX2-分区折叠：Section 组件（原生 button 头 + aria-expanded�
   assert.match(tdsrc, /function Section\(props\)/, '缺 Section 折叠组件')
   // 折叠头必须原生 button（本文件 div+onClick 纪律归零；键盘可达 + aria-expanded 供读屏）
   assert.match(tdsrc, /React\.createElement\('button', \{ onClick: function \(\) \{ if \(props\.onToggle\) props\.onToggle\(props\.k\) \}, 'aria-expanded': open \? 'true' : 'false'/, 'Section 头缺原生 button / aria-expanded')
-  // 默认口径：ops/act 展开，sys/arb/runs 折叠，adv 默认折叠但有歧义自动展开（useState 初始化 + 切卡重置同款）
-  assert.match(tdv, /return \{ ops: true, act: true, sys: false, arb: false, runs: false, adv: !!\(task && task\.escalation\) \}/, '缺省折叠口径不符（操作/当前动作展开；系统记录/仲裁史/runs 折叠）')
-  assert.match(tdv, /setFolds\(\{ ops: true, act: true, sys: false, arb: false, runs: false, adv: !!\(t && t\.escalation\) \}\)/, '切卡重置折叠态缺失')
+  // 默认口径：ops/act 展开，sys/arb/runs 折叠，adv 默认折叠但有活跃歧义自动展开（useState 初始化 + 切卡重置同款；
+  // task-mx2nn678 起活跃歧义走 isEscalationVisible 落定态过滤——resolved/archived/cancelled 卡不自动展开）
+  assert.match(tdv, /return \{ ops: true, act: true, sys: false, arb: false, runs: false, adv: !!\(task && isEscalationVisible\(task\)\) \}/, '缺省折叠口径不符（操作/当前动作展开；系统记录/仲裁史/runs 折叠）')
+  assert.match(tdv, /setFolds\(\{ ops: true, act: true, sys: false, arb: false, runs: false, adv: !!\(t && isEscalationVisible\(t\)\) \}\)/, '切卡重置折叠态缺失')
   // 五分区标题逐个点名 + open: folds 接线（受控折叠，状态在 DetailView）
   for (const s of ["k: 'ops', title: '⚡ 操作'", "k: 'act', title: '📡 当前动作'", "k: 'sys', title: '🗂 系统记录 · 流转轨迹'", "k: 'arb', title: '⚖ 仲裁史 · 裁决对话'", "k: 'runs', title: '👥 执行历史（runs）'"]) {
     const i = tdv.indexOf(s)
@@ -1367,9 +1373,12 @@ test('㉘UX2-高级操作折叠：仲裁/干预/手动派发/跳转/编辑收进
   // 高级操作 Section 在位（默认折叠，adv key；hint 列五要素）
   assert.ok(advRegion.indexOf("k: 'adv', title: '⚙ 高级操作'") >= 0, '缺 ⚙ 高级操作 折叠区')
   assert.ok(advRegion.indexOf('仲裁 · 干预 · 手动派发 · 跳转 · 编辑') >= 0, '高级操作 hint 缺五要素')
-  // ① 仲裁：tskb-escalation 块收进折叠区（HooksSection goArbitration 锚点不悬空）
+  // ① 仲裁：tskb-escalation 块收进折叠区（HooksSection goArbitration 锚点不悬空）；
+  // 表单渲染门禁走 isEscalationVisible（task-mx2nn678）——落定卡不渲染活跃裁决区，
+  // escalation 历史原文仍保留在系统记录/仲裁史分区（数据不删）
   assert.ok(advRegion.indexOf("id: 'tskb-escalation'") >= 0, '仲裁块未收进高级操作折叠区（tskb-escalation）')
   assert.ok(advRegion.indexOf('Worker 上报歧义 — 等待主窗口裁决') >= 0, '仲裁块标题丢失')
+  assert.match(advRegion, /isEscalationVisible\(task\) \? React\.createElement\('div', \{ id: 'tskb-escalation'/, '仲裁表单缺 isEscalationVisible 门禁（落定卡须隐藏活跃裁决区）')
   // ② 干预：tskb-adv-intervene 输入块收进折叠区
   assert.ok(advRegion.indexOf("id: 'tskb-adv-intervene'") >= 0, '干预输入未收进高级操作折叠区（tskb-adv-intervene）')
   assert.ok(advRegion.indexOf('高优先级介入（插入执行 Agent 队首）') >= 0, '干预块标题丢失')
@@ -1388,8 +1397,9 @@ test('㉘UX2-高级操作折叠：仲裁/干预/手动派发/跳转/编辑收进
   }
   // 属性编辑行（优先级/档位下拉）收进编辑子区：size 下拉紧随状态徽章（既有断言口径串原样保留）
   assert.ok(advRegion.indexOf("statusLabels[task.status] || task.status), React.createElement('select', { value: task.size || (state.teamMode ? 'standard' : ''") >= 0, '属性编辑行未收进编辑子区（size 下拉）')
-  // 歧义自动展开：escalation 出现时 adv 折叠区自动展开（待裁决上报不能被折叠埋没）
-  assert.match(tdv, /if \(task && task\.escalation\) setFolds\(function \(f\) \{ return f\.adv \? f : Object\.assign\(\{\}, f, \{ adv: true \}\) \}\)/, '缺歧义自动展开高级操作')
+  // 歧义自动展开：活跃歧义（isEscalationVisible 落定态过滤，task-mx2nn678）出现时 adv 折叠区自动展开
+  // （待裁决上报不能被折叠埋没；resolved/archived/cancelled 落定卡的历史歧义不触发）
+  assert.match(tdv, /if \(task && isEscalationVisible\(task\)\) setFolds\(function \(f\) \{ return f\.adv \? f : Object\.assign\(\{\}, f, \{ adv: true \}\) \}\)/, '缺歧义自动展开高级操作')
   // openAdv 锚点通道：操作区「编辑/干预」按钮展开折叠区并滚动（goArbitration 同款 scrollIntoView）
   assert.match(tdv, /function openAdv\(anchor\) \{[\s\S]*?document\.getElementById\(anchor\)/, '缺 openAdv 锚点滚动通道')
   assert.ok(tdv.indexOf("openAdv('tskb-adv-edit')") >= 0, '操作区「编辑」未接 openAdv')

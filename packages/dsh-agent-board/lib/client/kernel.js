@@ -468,10 +468,12 @@
         if (!state.isRootStable && state.open) { state.open = false; state.detailId = null } // 子代理会话（含连续 3 次 false 的真降级）：强制收起看板
         if (d && d.dispatchInfo && d.dispatchInfoAt && Date.now() - new Date(d.dispatchInfoAt).getTime() < 120000) { state.dispatchInfo = d.dispatchInfo } else { state.dispatchInfo = '' } // 瞬时通知 2min 内有效，过期强制清空（服务端写后不清曾致残留数天）
         // escalation 一等公民：出现新的待裁决任务 → 面板自动弹开直达该任务详情
-        // （escalation.question 在 tasksHash 序列化口径内：新歧义必然改变 hash → 必然走变化分支，不会漏弹）
+        // （escalation.question 在 tasksHash 序列化口径内：新歧义必然改变 hash → 必然走变化分支，不会漏弹；
+        //   已落定卡 resolved/archived/cancelled 的 escalation 不算新歧义（isEscalationVisible 过滤），
+        //   落定后落账不弹详情；重开回 pending 再变活跃时 id 已被清出 escalatedIds → 恢复自动弹。）
         if (tasksChanged) {
-          var newEsc = state.tasks.filter(function (t) { return t.escalation && state.escalatedIds.indexOf(t.id) < 0 })
-          state.escalatedIds = state.tasks.filter(function (t) { return t.escalation }).map(function (t) { return t.id })
+          var newEsc = state.tasks.filter(function (t) { return isEscalationVisible(t) && state.escalatedIds.indexOf(t.id) < 0 })
+          state.escalatedIds = state.tasks.filter(function (t) { return isEscalationVisible(t) }).map(function (t) { return t.id })
           if (newEsc.length > 0) { state.open = true; state.view = 'board'; state.detailId = newEsc[0].id }
           notify()
         }
@@ -653,6 +655,19 @@
 
     function ActorLink(props) { var id = props.id; if (!id || id === 'system' || id === 'unknown' || id === 'auto-dispatch') return React.createElement('span', { style: { color: C.text2 } }, id || '-'); return React.createElement('span', { onClick: function (e) { e.stopPropagation(); jumpTo(id) }, style: { color: C.brand, cursor: 'pointer', textDecoration: 'underline' }, title: '跳转到 ' + id }, shortId(id)) }
 
+    // ===== 歧义提示落定态过滤（反馈 n-mx2nmlyw8ehx，task-mx2nn678）=====
+    // 已落定（resolved/archived/cancelled）的卡不再把 escalation 当「活跃待裁决」展示：卡片红框/
+    // 左边条红染、状态条歧义计数（boardStatusCounts）、新歧义自动弹详情（fetchTasks）、列排序浮顶、
+    // 详情页自动展开与仲裁表单（task-detail）一律先过这里；pending/in-progress/verifying/blocked/draft
+    // 的提示与裁决入口不变。escalation 字段本身保留（系统记录/仲裁史的历史原文照常展示，不删审计数据）；
+    // 落定卡重开回 pending 后提示即恢复（status 回非落定）。纯函数（只读 t）——四模块同作用域拼装
+    // （build-client.cjs 声明提升），board-list/task-detail 直接复用，不重复实现。
+    function isEscalationVisible(t) {
+      if (!t || !t.escalation) return false
+      var st = t.status
+      return st !== 'resolved' && st !== 'archived' && st !== 'cancelled'
+    }
+
     // ===== 方案 F：会话标题栏常驻看板状态条（BoardStatusBar，task-mwndjbb8）=====
     // 状态常驻：不点开看板就知道「有没有事、什么事」（原型 prototype/ux-redesign.html 方案 F）。
     //   ⚡ 在跑数 / 📋 待办数 / 🔍 验收数 / ⚠️ 歧义数（红）/ ⛔ 阻塞数（黄），仅显非零段。
@@ -662,6 +677,8 @@
     // toggle 行为与原按钮逐字同效：state.open 取反 + notify）。
     // 有歧义变红、有阻塞变黄（歧义优先红——待裁决比阻塞更需要主窗口注意力，与按钮 esc 徽章同 C.err）；
     // 五计数全零（无活跃）时淡化为静态「📋 看板」入口，不占注意力（仍可点开）。
+    // 歧义计数走 isEscalationVisible（task-mx2nn678）：resolved/archived/cancelled 落定卡的
+    // escalation 历史字段不计入 esc、不触发红态（活跃待裁决才算数）。
     function boardStatusCounts(tasks) {
       var n = 0, p = 0, v = 0, e = 0, b = 0
       for (var i = 0; i < (tasks || []).length; i++) {
@@ -670,7 +687,7 @@
         else if (t.status === 'pending') p++
         else if (t.status === 'verifying') v++
         else if (t.status === 'blocked') b++
-        if (t.escalation) e++
+        if (isEscalationVisible(t)) e++
       }
       return { run: n, pend: p, verify: v, esc: e, block: b }
     }
@@ -735,7 +752,7 @@
       else if (detailId) { content = React.createElement(DetailView) }
       else {
         var prioRank = { critical: 4, high: 3, medium: 2, low: 1 }
-        var cols = COLUMNS.map(function (st) { var colTasks = active.filter(function (t) { return t.status === st }); colTasks.sort(function (a, b) { var e = (b.escalation ? 1 : 0) - (a.escalation ? 1 : 0); if (e) return e; var sk = (b.stuckSince ? 1 : 0) - (a.stuckSince ? 1 : 0); if (sk) return sk; var db = (depsBlocked(a) ? 1 : 0) - (depsBlocked(b) ? 1 : 0); if (db) return db; var p = (prioRank[b.priority] || 2) - (prioRank[a.priority] || 2); if (p) return p; return (a.createdAt || '').localeCompare(b.createdAt || '') }); var isOver = dragOver === st; return React.createElement('div', { key: st, onDragOver: function (e) { onColDragOver(e, st) }, onDragLeave: function () { onColDragLeave(st) }, onDrop: function (e) { onColDrop(e, st) }, style: { flex: '1 1 0', minWidth: 150, borderRadius: 8, padding: 6, background: isOver ? C.nested : 'transparent', border: isOver ? '1px dashed ' + C.brand : '1px dashed transparent', transition: 'background .15s, border .15s' } }, React.createElement('div', { title: (COLUMN_META[st] || {}).title, style: { fontSize: C.fsSub, fontWeight: 600, color: C.text2, marginBottom: 4, padding: '0 2px', cursor: 'help' } }, (statusLabels[st] || st) + ' (' + colTasks.length + ')'), colTasks.length === 0 ? React.createElement('div', { style: { fontSize: C.fsAux, color: C.text2, opacity: 0.7, padding: '2px 6px 8px', textAlign: 'center' } }, (COLUMN_META[st] || {}).empty) : colTasks.map(function (t) { return React.createElement(Card, { key: t.id, task: t }) })) })
+        var cols = COLUMNS.map(function (st) { var colTasks = active.filter(function (t) { return t.status === st }); colTasks.sort(function (a, b) { var e = (isEscalationVisible(b) ? 1 : 0) - (isEscalationVisible(a) ? 1 : 0); if (e) return e; var sk = (b.stuckSince ? 1 : 0) - (a.stuckSince ? 1 : 0); if (sk) return sk; var db = (depsBlocked(a) ? 1 : 0) - (depsBlocked(b) ? 1 : 0); if (db) return db; var p = (prioRank[b.priority] || 2) - (prioRank[a.priority] || 2); if (p) return p; return (a.createdAt || '').localeCompare(b.createdAt || '') }); var isOver = dragOver === st; return React.createElement('div', { key: st, onDragOver: function (e) { onColDragOver(e, st) }, onDragLeave: function () { onColDragLeave(st) }, onDrop: function (e) { onColDrop(e, st) }, style: { flex: '1 1 0', minWidth: 150, borderRadius: 8, padding: 6, background: isOver ? C.nested : 'transparent', border: isOver ? '1px dashed ' + C.brand : '1px dashed transparent', transition: 'background .15s, border .15s' } }, React.createElement('div', { title: (COLUMN_META[st] || {}).title, style: { fontSize: C.fsSub, fontWeight: 600, color: C.text2, marginBottom: 4, padding: '0 2px', cursor: 'help' } }, (statusLabels[st] || st) + ' (' + colTasks.length + ')'), colTasks.length === 0 ? React.createElement('div', { style: { fontSize: C.fsAux, color: C.text2, opacity: 0.7, padding: '2px 6px 8px', textAlign: 'center' } }, (COLUMN_META[st] || {}).empty) : colTasks.map(function (t) { return React.createElement(Card, { key: t.id, task: t }) })) })
         // 归档区：排序选择器（默认归档时间降序）+ 纵向滚动列表（不再横向拉条）
         var archSorted = archived.slice().sort(function (a, b) {
           if (state.archSort === 'title') return (a.title || '').localeCompare(b.title || '')
