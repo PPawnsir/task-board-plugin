@@ -4,7 +4,9 @@
 // 通用超时包装 / 活跃 run 表与派发履历访问。共享状态全部经 state 显式注入（别名为本地 var）。
 // 另出口纯函数 isFullSessionId（幻影板防线口径，rpc.mjs 直接 import 复用，与 policy.mjs 纯函数同例）
 // 与 hasChildDirectory/childSessionsOf（子会话目录统一源：旧 listChildren 兼容 + rc.5 listDescendants
-// 持久 catalog 主源 + agents.list 活体回退；rpc/settle/dispatch 三面直接 import，与 isFullSessionId 同例）。
+// 持久 catalog 主源 + agents.list 活体回退；rpc/settle/dispatch 三面直接 import，与 isFullSessionId 同例）
+// 及 liveChildSessionsOf（UI 直查面专用活体目录：旧 listChildren 兼容 + agents.list 过滤，永不碰
+// listDescendants——task-mx2vny9k，rpc.mjs 的 list-children 直接 import）。
 
 // 完整会话 id 结构判定（防幻影板，task-muuf0o7a）：真实 root 会话 id 形如
 // session-cc24eb5c-702c-...（长度 ≥20 且至少两个 '-'）；裸短 id（如 cc24eb5c——某次调用
@@ -90,6 +92,58 @@ export function childSessionsOf(ctx, sid, signal) {
     // agents.list 活体回退：全表 + header 过滤。查询本身同步（list 是同步 registry 读），
     // 包 Promise 只为统一消费面；list() 抛错转 rejection 透传——四个消费点都有既有 catch
     // （跳过/可见化），不在这里吞错。
+    return Promise.resolve().then(function () {
+      var all = ag.list() || []
+      var out = []
+      for (var i = 0; i < all.length; i++) {
+        var a = all[i]; if (!a) continue
+        var h = a.session && a.session.header
+        if (!h || h.origin !== 'subagent') continue
+        if (String(h.parentSession || '') !== String(sid)) continue
+        var cid = String(a.id || h.id || '')
+        if (!cid) continue
+        out.push({ sessionId: cid, id: cid, label: String(a.label || a.name || '') })
+      }
+      return out
+    })
+  }
+  return null
+}
+
+// ===== 活体目录（task-mx2vny9k）：UI 直查面专用的子会话清单源 =====
+// 背景：v1.9.14 重启后 listDescendants 持久 catalog 查询在真机上永久挂起（实证：get-tasks 200ms
+// 正常、list-children >120s 无返回、三个会话 8s 探针全超时而服务端健康）。childSessionsOf 的持久
+// 主源对恢复/哨兵路径是正确选择——那边全带超时保护（reconcile/哨兵 withTimeout 5s、终止核验 3s
+// race）；但 list-children RPC 是 UI 无超时直查面，等持久查询=用户可见的无限转圈。
+// 活体目录永不碰 listDescendants：旧宿主 listChildren 在位 → 保持原行为（与 childSessionsOf 首分支
+// 同一透传+归一链）；rc.5 无旧 API → agents.list 全表 + parentSession/origin 过滤只收直接子代理
+// （判据与 childSessionsOf 活体回退分支逐字同源，主 fork/孙代理/别家子代理全排除）。冷子会话不在
+// 活体表是 UI 面可接受的代价（列表短暂少行 vs 无界挂起）；「冷子会话不得误判死亡」的红线在
+// reconcile/死会话哨兵侧——那两个消费点继续走 childSessionsOf 持久主源，绝不改道本函数，
+// agents.list 空结果不是冷会话死亡证据。无任何目录能力 → null（≠ 空数组，调用方保留既有
+// 「查不了」语义）。查询统一包成 Promise：同步抛错也转 rejection，消费方 catch 口径单一。
+export function liveChildSessionsOf(ctx, sid, signal) {
+  var subs = (ctx && ctx.subagents) || null
+  if (subs && typeof subs.listChildren === 'function') {
+    // 旧宿主路径：透传调用（signal 原样传递），返回行按消费面历史口径归一（label||title||mode，
+    // 与 childSessionsOf 首分支同一链）。异常原样转 rejection 交给调用方既有 catch。
+    return Promise.resolve().then(function () { return subs.listChildren(sid, signal) }).then(function (kids) {
+      var out = []
+      var list = Array.isArray(kids) ? kids : []
+      for (var i = 0; i < list.length; i++) {
+        var c = list[i]; if (!c) continue
+        var cid = String(c.sessionId || c.id || '')
+        if (!cid) continue
+        out.push({ sessionId: cid, id: cid, label: String(c.label || c.title || c.mode || '') })
+      }
+      return out
+    })
+  }
+  var ag = (ctx && ctx.agents) || null
+  if (ag && typeof ag.list === 'function') {
+    // rc.5 活体目录：agents.list 同步 registry 读 + 直接子代理过滤（判据与 childSessionsOf 活体
+    // 回退分支同源：parentSession===sid 且 origin==='subagent'）。同步读包 Promise 只为统一消费面；
+    // list() 抛错转 rejection 透传（list-children RPC 的既有 catch 会可见化）。
     return Promise.resolve().then(function () {
       var all = ag.list() || []
       var out = []

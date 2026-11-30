@@ -637,6 +637,49 @@ test('死会话哨兵 rc.5 路径（task-mwzzub2w）：无 listChildren 时查 a
   assert.equal(h2.runs['g2'], undefined, '活跃 rec 摘除')
 })
 
+// ===== 死会话哨兵持久目录红线（task-mx2vny9k）：list-children 切活体目录后，哨兵不得跟着改道 =====
+// v1.9.14 重启后 listDescendants 持久查询挂死的真机形态下：哨兵仍走 childSessionsOf 持久主源
+// （listDescendants 在位即用之，不回退 agents.list——活体空表不是冷子会话死亡证据，误判=误杀健康
+// 续跑）。挂死查询被 withTimeout 超时收口 → 查询失败 → 不判定，交给既有结算通道。
+// 本桩 withTimeout：短窗（哨兵/reconcile 的 5s 查询保护）压缩到 20ms（同一「超时→rejection」语义）；
+// 长窗（硬超时臂 120min 等）保持本桩既有直通口径——不真挂定时器、不误触硬臂。
+test('死会话哨兵持久目录红线（task-mx2vny9k）：listDescendants 永久 pending + agents.list 空 → 超时不判死（不得改活体目录兜底）', async () => {
+  var t = mkGateTask({ runs: [gateResumeRow('prov/glm-5.3-flash')] })
+  var board = mkGateBoard([t])
+  board.workerModel = 'prov/glm-5.3-flash'
+  var descCalls = 0
+  var h = mkGateDispatch(board, {
+    subagents: {
+      list: function () { return ['mock'] },
+      getProvider: function () { return { inheritsParentContext: false } },
+      start: async function () { throw new Error('不该走一次性路径') },
+      startContinuable: async function () { throw new Error('续跑命中时不该 fresh spawn') },
+      sendMessage: async function () { return 'm2' },
+      // v1.9.14 重启后真机形态：持久 catalog 查询永久挂起
+      listDescendants: function () { descCalls++; return new Promise(function () {}) },
+    },
+    // 活体面故意留空：若哨兵误用 liveChildSessionsOf/agents.list 兜底，空表会被当成死亡证据 → 误杀
+    agents: { list: function () { return [] } },
+  }, null, {
+    withTimeout: function (p, ms) {
+      if (ms > 10000) return p // 长窗（硬超时臂等）与既有桩口径一致：直通不真挂定时器
+      return Promise.race([Promise.resolve(p), new Promise(function (_, rej) { setTimeout(function () { rej(new Error('死会话哨兵 listChildren timeout')) }, 20) })])
+    },
+  })
+  await h.dispatch.poolCycle(GATE_SID)
+  await flushGate()
+  assert.equal(h.runs['g1'] && h.runs['g1'].resumed, true, '续跑先正常落闸（哨兵随后接管）')
+  assert.ok(gateWatchArms(h).length >= 1, '死亡哨兵短延时臂在位')
+  // 触发哨兵：持久查询挂死 → withTimeout 超时 rejection → 不判定（不是拿 agents.list 空表判死）
+  gateWatchArms(h).forEach(function (c) { c.cb() })
+  await new Promise(function (r) { setTimeout(r, 60) }) // 等压缩窗 withTimeout 走完 rejection 分支
+  await flushGate()
+  assert.ok(descCalls >= 1, '哨兵仍查询持久 listDescendants（childSessionsOf 主源，不改道活体目录）')
+  assert.equal(t.status, 'in-progress', '查询超时 → 不判定：健康续跑不被误杀（冷子会话不当死亡证据）')
+  assert.ok(h.runs['g1'], '活跃 rec 保留（结算归事件/超时通道）')
+  assert.equal(t.runs[1].outcome, 'running', '续跑留档不被误关')
+})
+
 // ===== 挂死零产出检测（task-mvqcoz9l）：在跑 worker/verifier run 日志字节零增长判死重派+喂熔断 =====
 // 原形（2026-10-27 降级实测）：glm-5.2 续跑挂「连接开着永不响应」——会话不死（死会话哨兵查不出）、
 // 不报错（无 settle 事件）、零产出（日志零增长 7 分钟），running 假相直到人工终止。本套与死会话哨兵

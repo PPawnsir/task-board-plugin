@@ -6512,7 +6512,7 @@ test('no-root 刷屏根治接线断言（源码级）：闸门/防线/兜底注�
   // ② touchSession 注册口接入 isFullSessionId；纯函数出口 + rpc.mjs 直引（task-mwzzub2w：目录统一源 childSessionsOf 同款直引出口）
   assert.match(ses, /export function isFullSessionId\(sid\)/)
   assert.match(ses, /sid !== 'unknown' && isFullSessionId\(sid\)\) knownSessions\[sid\]/)
-  assert.match(rpc, /import \{ isFullSessionId, isRootSessionHeader, childSessionsOf \} from '\.\/session\.mjs'/)
+  assert.match(rpc, /import \{ isFullSessionId, isRootSessionHeader, childSessionsOf, liveChildSessionsOf \} from '\.\/session\.mjs'/)
   // create-task handler 校验在 mutateLocked 之前（拒绝时不建板）
   // 窗口放宽到 700：幻影板防线与 return mutateLocked 之间新增了 hooks 角色门禁（本批 hooks=agent run；
   // hooks 是高权限入口，只许主窗口设置），防线本身仍紧随 handler 开头
@@ -6637,6 +6637,81 @@ test('list-children rc.5 路径：无 listChildren → agents.list 过滤只收�
   assert.deepEqual(rLegacy.children, [{ id: 'c1', label: 'worker:k1' }, { id: 'c2', label: '' }])
   const rLegacyErr = await mkRpcHandlers(mkBoard([]), null, { subagents: { listChildren: async () => { throw new Error('boom') } } })['list-children']({})
   assert.equal(rLegacyErr.ok, true); assert.deepEqual(rLegacyErr.children, []); assert.match(rLegacyErr.error, /boom/)
+})
+
+// ===== list-children 挂起根修（task-mx2vny9k）：UI 直查面切活体目录，持久 listDescendants 只留给带超时保护的恢复/哨兵 =====
+// v1.9.14 重启后真机实证：get-tasks 200 正常、list-children >120s 无返回（listDescendants 持久查询
+// 永久 pending，UI 直查面无超时被拖挂）。行为级：挂死持久查询在位 + agents.list 有活子代理 → RPC
+// 立即返回 live children（1s 竞速锁「不得无界等待」）；无 live child → 空数组；冷子会话不在活体表
+// 是 UI 面可接受代价——死亡判定红线在 reconcile/哨兵侧（见 settle-stop-interrupt / 源码级接线断言）。
+test('list-children 挂起根修（task-mx2vny9k）：listDescendants 永久 pending 时仍立即返回 live children；无 live child 返回空数组', async () => {
+  const descCalls = []
+  const hangCtx = {
+    subagents: {
+      // v1.9.14 重启后真机形态：持久 catalog 查询永久挂起；另留 start 等无关服务避免误触其他路径
+      listDescendants: function () { descCalls.push(1); return new Promise(function () {}) },
+      list: () => ['mock'], start: async () => ({}), sendMessage: async () => ({}), interrupt: () => {},
+    },
+    agents: {
+      list: () => [
+        { id: KID1, label: 'worker:task-x', session: { header: { id: KID1, parentSession: FULL_SID, origin: 'subagent', delegationDepth: 1 } } },
+        { id: KID_FORK, session: { header: { id: KID_FORK, parentSession: FULL_SID, delegationDepth: 0, isSeeded: true } } }, // 主 fork/seed：排除
+        { id: KID_GRAND, session: { header: { id: KID_GRAND, parentSession: KID1, origin: 'subagent', delegationDepth: 2 } } }, // 孙代理：排除
+      ],
+    },
+  }
+  const h = mkRpcHandlers(mkBoard([]), null, hangCtx)
+  // 无界等待防线：1s 竞速——旧实现会 await 挂死的 listDescendants 永不返回
+  const r = await Promise.race([
+    h['list-children']({}),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('list-children 无界等待回归：1s 未返回')), 1000)),
+  ])
+  assert.equal(r.ok, true)
+  assert.deepEqual(descCalls, [], 'list-children RPC 不得触碰持久 listDescendants（挂死源）')
+  assert.deepEqual(r.children, [{ id: KID1, label: 'worker:task-x' }], '立即返回 live children（直接子代理过滤不回退：主 fork/孙代理排除）')
+  // 无 live child（agents.list 空表 + 挂死持久查询在位）→ 安静返回空数组，不等待不冒错
+  const hEmpty = mkRpcHandlers(mkBoard([]), null, {
+    subagents: { listDescendants: () => new Promise(function () {}) },
+    agents: { list: () => [] },
+  })
+  const rEmpty = await Promise.race([
+    hEmpty['list-children']({}),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('空活体表也不得等待持久查询')), 1000)),
+  ])
+  assert.equal(rEmpty.ok, true)
+  assert.deepEqual(rEmpty.children, [], '无 live child → 空数组（UI 面安静返回，不是挂起也不是 error）')
+  assert.equal('error' in rEmpty, false)
+  // 边界：无 listChildren、无 agents.list、只有挂死的 listDescendants → null → 空列表 ok:true
+  const rNoLive = await mkRpcHandlers(mkBoard([]), null, { subagents: { listDescendants: () => new Promise(function () {}) } })['list-children']({})
+  assert.equal(rNoLive.ok, true)
+  assert.deepEqual(rNoLive.children, [], '活体面缺席 → 空列表（不退回持久查询兜底，不冒错）')
+  assert.equal('error' in rNoLive, false)
+})
+
+test('list-children 挂起根修（源码级）：RPC 切 liveChildSessionsOf 活体目录；reconcile/哨兵/终止核验仍走 childSessionsOf 持久主源 + 既有超时', () => {
+  const rpc = readFileSync(new URL('../lib/rpc.mjs', import.meta.url), 'utf8')
+  const settleSrc = readFileSync(new URL('../lib/settle.mjs', import.meta.url), 'utf8')
+  const dsp = readFileSync(new URL('../lib/dispatch.mjs', import.meta.url), 'utf8')
+  // ① list-children RPC：活体目录 liveChildSessionsOf——UI 直查面不得无界等待持久查询
+  assert.match(rpc, /handle\('list-children', async function \(args\) \{ var sid = rpcSessionId\(args\); var q = liveChildSessionsOf\(ctx, sid\)/)
+  // list-children 的 handle 体内不得再出现 childSessionsOf（防将来手滑改回持久主源）
+  const lcBody = rpc.slice(rpc.indexOf("handle('list-children'"), rpc.indexOf("handle('list-children'") + 1200)
+  assert.doesNotMatch(lcBody, /childSessionsOf\(/, 'list-children handle 体内不得调用 childSessionsOf（持久查询挂死源）')
+  // ② 终止核验（rpc.mjs blindTarget 路径）保持 childSessionsOf 持久主源 + 3s 超时兜底（挂死不能拖住 terminate）
+  assert.match(rpc, /var kidsQ = childSessionsOf\(ctx, sid, makeSignal\(\)\)/)
+  assert.match(rpc, /listChildren 核验超时/)
+  // ③ 重启 reconcile（settle.mjs）保持 childSessionsOf + withTimeout 5s（agents.list 空结果不当冷会话死亡证据）
+  assert.match(settleSrc, /var q = childSessionsOf\(ctx, sid\)/)
+  assert.match(settleSrc, /await withTimeout\(q, 5000, 'reconcile listChildren'\)/)
+  // ④ 死会话哨兵（dispatch.mjs）保持 childSessionsOf + withTimeout 5s
+  assert.match(dsp, /q = childSessionsOf\(ctx, sid\)/)
+  assert.match(dsp, /withTimeout\(q, 5000, '死会话哨兵 listChildren'\)/)
+  // ⑤ 活体目录出口在 session.mjs 导出（与 childSessionsOf 同源双出口）
+  const ses = readFileSync(new URL('../lib/session.mjs', import.meta.url), 'utf8')
+  assert.match(ses, /export function liveChildSessionsOf\(ctx, sid, signal\)/)
+  // 活体目录体内永不调用 listDescendants（挂死源红线）
+  const liveBody = ses.slice(ses.indexOf('export function liveChildSessionsOf'), ses.indexOf('export function liveChildSessionsOf') + 2400)
+  assert.doesNotMatch(liveBody, /listDescendants/, 'liveChildSessionsOf 体内不得出现 listDescendants')
 })
 
 // ===== 史诗 hooks UI（task-muuw56yf）：卡片相位徽章 + 详情页 hooks 编辑区 =====

@@ -1,7 +1,7 @@
 // 主会话 fork/seed 判根回归（Issue：ontology_ai 主窗口 task_create 被误判为子代理，2026-11-24）
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createSession, isRootSessionHeader, hasChildDirectory, childSessionsOf } from '../lib/session.mjs'
+import { createSession, isRootSessionHeader, hasChildDirectory, childSessionsOf, liveChildSessionsOf } from '../lib/session.mjs'
 
 const MAIN_FORK = 'session-aa61f7c9-0e21-4080-b252-4b95ada9b7c4'
 const PREVIOUS_MAIN = 'session-0c60e64e-3389-4242-98d8-52e910ba1ac2'
@@ -170,4 +170,67 @@ test('目录源旧宿主路径：listChildren 原样兼容（归一化 + 旧 API
   // 同步抛错同样转 rejection（消费方 catch 口径单一）
   const ctxSyncErr = { subagents: { listChildren: () => { throw new Error('sync-boom') } } }
   await assert.rejects(() => childSessionsOf(ctxSyncErr, MAIN_FORK), /sync-boom/)
+})
+
+// ===== 活体目录 liveChildSessionsOf（task-mx2vny9k：v1.9.14 重启后 listDescendants 持久查询真机挂起，
+// UI 直查面不得无界等待；reconcile/哨兵继续走 childSessionsOf 持久主源）=====
+test('活体目录：listDescendants 永久 pending 也不等待——直接收 agents.list 直接子代理，绝不调用持久查询', async () => {
+  const descCalls = []
+  const ctx = {
+    subagents: {
+      // v1.9.14 重启后真机形态：持久 catalog 查询永久挂起（>120s 无返回）
+      listDescendants: function (sid, sig) { descCalls.push({ sid: sid, sig: sig }); return new Promise(function () {}) },
+    },
+    agents: {
+      list: () => [
+        mkAgent(MAIN_FORK, mainForkHeader), // 主 fork/seed（parentSession+depth=0）：不算子会话
+        mkAgent(CHILD, childHeader, 'worker:task-x'), // 唯一直接子代理
+        mkAgent(GRANDCHILD, { id: GRANDCHILD, parentSession: CHILD, origin: 'subagent', delegationDepth: 2 }), // 孙代理
+        mkAgent(OTHER_CHILD, { id: OTHER_CHILD, parentSession: OTHER_ROOT, origin: 'subagent', delegationDepth: 1 }), // 别家子代理
+        mkAgent('weird', { parentSession: MAIN_FORK }), // 有父但无 origin：不收
+      ],
+    },
+  }
+  // 无界等待防线：1s 竞速——活体目录必须立即返回（绝不 await 挂死的持久查询）
+  const kids = await Promise.race([
+    liveChildSessionsOf(ctx, MAIN_FORK),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('活体目录被持久查询拖挂：1s 未返回')), 1000)),
+  ])
+  assert.deepEqual(descCalls, [], '活体目录绝不调用 listDescendants（挂死源）')
+  assert.deepEqual(kids, [{ sessionId: CHILD, id: CHILD, label: 'worker:task-x' }],
+    '直接子代理在列；主 fork/孙代理/别家/无 origin 全排除（过滤与 childSessionsOf 活体分支同口径，不回退）')
+})
+
+test('活体目录：无 live child 返回空数组；旧 listChildren 在位保持原行为；无目录能力返回 null（不退回持久查询）', async () => {
+  // 无 live child：agents.list 空表 → []（确认无活子会话，UI 面安静返回空列表，不是 null）
+  assert.deepEqual(await liveChildSessionsOf({ agents: { list: () => [] } }, MAIN_FORK), [], '无 live child → 空数组')
+  // agents.list 只剩非直接子代理（孙代理/别家）→ 同样空数组（过滤不回退）
+  const ctxNoDirect = {
+    agents: { list: () => [
+      mkAgent(GRANDCHILD, { id: GRANDCHILD, parentSession: CHILD, origin: 'subagent', delegationDepth: 2 }),
+      mkAgent(OTHER_CHILD, { id: OTHER_CHILD, parentSession: OTHER_ROOT, origin: 'subagent', delegationDepth: 1 }),
+    ] },
+  }
+  assert.deepEqual(await liveChildSessionsOf(ctxNoDirect, MAIN_FORK), [], '无直接子代理 → 空数组（孙代理/别家不串门）')
+  // 旧宿主：listChildren 在位 → 原样兼容（childSessionsOf 首分支同一透传+归一链），不碰 listDescendants/agents.list
+  const legacyCalls = []
+  const ctxLegacy = {
+    subagents: {
+      listChildren: (sid) => { legacyCalls.push(sid); return [{ sessionId: 'c-old-1', label: 'worker:k1' }, { id: 'c-old-2', title: 't2' }, null, {}] },
+      listDescendants: async () => { throw new Error('旧 API 在位时不得调用 listDescendants') },
+    },
+    agents: { list: () => { throw new Error('旧 API 在位时不得读 agents.list') } },
+  }
+  assert.deepEqual(await liveChildSessionsOf(ctxLegacy, MAIN_FORK), [
+    { sessionId: 'c-old-1', id: 'c-old-1', label: 'worker:k1' },
+    { sessionId: 'c-old-2', id: 'c-old-2', label: 't2' },
+  ], '旧 listChildren 路径原样兼容（label||title||mode 归一 + 空行/空 id 剔除）')
+  assert.deepEqual(legacyCalls, [MAIN_FORK], '查询入参原样透传')
+  // 无目录能力 → null（调用方维持「查不了」语义）
+  assert.equal(liveChildSessionsOf({}, MAIN_FORK), null, 'subagents/agents 都缺席 → null')
+  assert.equal(liveChildSessionsOf({ subagents: { listDescendants: () => new Promise(function () {}) } }, MAIN_FORK), null,
+    '只有挂死的持久目录而无活体面 → null（活体目录绝不退回 listDescendants 兜底）')
+  // 异常透传：旧 API 抛错转 rejection（消费方 catch 口径与 childSessionsOf 同一）
+  await assert.rejects(() => liveChildSessionsOf({ subagents: { listChildren: async () => { throw new Error('live-boom') } } }, MAIN_FORK), /live-boom/)
+  await assert.rejects(() => liveChildSessionsOf({ agents: { list: () => { throw new Error('live-sync-boom') } } }, MAIN_FORK), /live-sync-boom/)
 })
