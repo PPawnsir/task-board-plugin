@@ -41,7 +41,7 @@
 | **0.1.7 ~ 0.1.7-x**（含 rc） | **≥ 1.2.2（必须）** | 0.1.7 会话日志升级为 format v4：插件消息 `source.kind` 必须是生产者自有 kind。1.2.1 及更早会在**任务完成/阻塞回执**落盘时抛 `SessionFormatError: format v4 message requires a producer-owned source kind`，并连带使主窗口当前轮次失败（表现为「本轮运行失败」）；同时「跳转会话」因宿主移除 `sessions.open` 而失效（控制台 `sessionsSvc.open is not a function`），卡片活动心跳读不到 v4 日志（`session.v4.jsonl.zstd`） |
 | 0.1.5-rc.1 ~ 0.1.6 | ≤ 1.2.1 | 1.2.2 起按 0.1.7 协议编写（v4 source kind、`uiWorkspace.openSession` 跳转），旧宿主未做回归验证，建议停留 1.2.1 |
 
-> 当前版本 **v1.9.14** 已在宿主 **0.2.2-rc.5** 实测：923 断言全绿 + Verifier 变异回归。修复 rc.5 子会话契约：① **子会话目录统一适配**（旧 `listChildren` 兼容 → `listDescendants` 持久 catalog 主源 → `agents.list` 回退；list-children/reconcile/死会话哨兵/终止核验全覆盖，只收直接子代理）；② **停泊额度释放恢复**（`drainChildren` 移除后，用本进程留存 `Activation.dispose` 精确释放永不续跑子会话，活跃/续跑目标保护，冷会话安全跳过，绝不以整树 `drainDescendants` 替代）。上一版 v1.9.13 增加拆解策略、主 fork 判根与流程实时编辑。
+> 当前版本 **v1.9.15** 已在宿主 **0.2.2-rc.5** 实测：936 断言全绿 + 插件重载后真机 Worker→Verifier→resolved + 完成回执实际投递。① **已落定卡片不再展示活跃歧异**（`resolved/archived/cancelled` 过滤卡片红染、状态计数、自动弹详情与裁决区，历史仲裁记录保留）；② **`list-children` 真机挂起修复**（UI 直查改 `liveChildSessionsOf`，旧 `listChildren` 兼容 / rc.5 `agents.list` 直接子代理过滤；持久 `listDescendants` 只留带超时保护的 reconcile/哨兵/终止核验，禁止活体回退误判冷会话）。上一版 v1.9.14 完成子会话目录与停泊释放契约迁移。
 
 ```sh
 dsh plugin --profile web add dsh-agent-board@latest   # 0.1.7+/0.2.x 宿主（推荐）
