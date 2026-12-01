@@ -3084,6 +3084,138 @@ test('驳回信息全量带回④：approved 路径零 rejection 消息（双通
   assert.equal(t.messages.filter(m => m.kind === 'rejection').length, 0)
 })
 
+// ===== 空理由驳回硬门禁（task-mx4lc7ob，反馈 n-mx4c1wt8rbs0）=====
+// 事故实证：Verifier 空理由驳回（board_verdict 只带 {taskId, verdict:'rejected'}）直接落占位文案
+// 「驳回方未填写原因」并整卡重派（task-mx49p0j7 ×2、task-mx4d9lh3 复发），下一任 Worker 拿不到
+// 任何可定位返工信息。硬闸门四路全锁：工具通道拒收零副作用 / 占位语判定矩阵 / approved 与人工通道
+// 不受影响 / 文本通道无有效理由 REJECTED 归入 verifyRetries-人工通道而非落账驳回。
+test('空理由硬门禁①：board_verdict rejected 空 summary/checks → 拒收带指引，零落账零重派；补写后正常落账', async () => {
+  const board = mkBoard([mkTask({ id: 'e1', status: 'verifying', rejectCount: 1, history: [{ from: 'pending', to: 'verifying', note: '前置' }] })])
+  const h = mkRpcHandlers(board)
+  const r = await h.__tools['board_verdict'].execute({ taskId: 'e1', verdict: 'rejected' }, {})
+  assert.equal(r.ok, false)
+  assert.match(r.error, /rejected 必须附带可定位的驳回原因/)
+  assert.match(r.error, /失败命令与真实输出、未过的断言、相关文件:行号、或实际 vs 预期差距/)
+  assert.match(r.error, /请在同一 run 补写完整理由后重新提交/)
+  const t = board.tasks[0]
+  assert.equal(t.status, 'verifying', '状态不动：不落账、不回 pending 重派')
+  assert.equal(t.verification, undefined, '零落账：不写 verification')
+  assert.equal(t.rejectCount, 1, '驳回计数不动')
+  assert.equal(t.messages.length, 0, '零落账：messages 无驳回包')
+  assert.equal(t.history.length, 1, '零落账：history 不新增')
+  // 占位语同拒收（实证形态：只填一个「无」/none/n/a；板级通知零触发——本 harness 未接通知为 no-op）
+  const r2 = await h.__tools['board_verdict'].execute({ taskId: 'e1', verdict: 'rejected', summary: '无', checks: 'n/a' }, {})
+  assert.equal(r2.ok, false); assert.match(r2.error, /可定位的驳回原因/)
+  assert.equal(t.verification, undefined, '占位语同样零落账')
+  // 同一 run 补写可定位理由后重调 → 正常落账驳回并重派（拒收不锁死后续提交）
+  const r3 = await h.__tools['board_verdict'].execute({ taskId: 'e1', verdict: 'rejected', summary: 'npm test 失败：断言 3 !== 4（lib/core.mjs:100）' }, {})
+  assert.equal(r3.ok, true, '补写后放行')
+  assert.equal(t.status, 'pending', '有效理由驳回照常重派（in-progress → pending）')
+  assert.equal(t.rejectCount, 2, '驳回计数此时才 +1')
+  assert.equal(t.messages.filter(m => m.kind === 'rejection').length, 1, '驳回包正常落账')
+  assert.match(t.messages.filter(m => m.kind === 'rejection')[0].text, /npm test 失败：断言 3 !== 4/)
+  const p = core.buildWorkerPrompt(t, '', false)
+  assert.match(p, /npm test 失败：断言 3 !== 4（lib\/core\.mjs:100）/, '重派 Worker prompt 带上完整驳回理由')
+})
+
+test('空理由硬门禁②：rejectionReasonErr / isPlaceholderReason 判定矩阵（空/纯标点/占位语 vs 任一字段有效）', () => {
+  // 双字段全占位 → 拒
+  assert.ok(core.rejectionReasonErr('', ''), '双空拒')
+  assert.ok(core.rejectionReasonErr('  \n ', undefined), '纯空白拒')
+  assert.ok(core.rejectionReasonErr('。？！- -', '……'), '纯标点拒')
+  assert.ok(core.rejectionReasonErr('无', '暂无'), '中文占位语拒')
+  assert.ok(core.rejectionReasonErr('无测试概要', '未填写'), '任务描述点名的占位形态拒')
+  assert.ok(core.rejectionReasonErr('none', 'N/A'), '英文占位语拒（大小写与斜杠归一：N/A→na）')
+  assert.ok(core.rejectionReasonErr('unknown', 'nothing'), 'unknown/nothing 拒')
+  // 任一字段有效 → 放行（另一字段占位不拖累）
+  assert.equal(core.rejectionReasonErr('npm test 失败：assert 3 !== 4（core.mjs:100）', ''), null, 'summary 有效 checks 空放行')
+  assert.equal(core.rejectionReasonErr('', '断言未过（test/core.test.mjs:3014）'), null, 'checks 有效 summary 空放行')
+  assert.equal(core.rejectionReasonErr('无', '失败命令 npm test，断言红在 lib/rpc.mjs:1395'), null, 'summary 占位 checks 有效放行')
+  assert.equal(core.rejectionReasonErr('缺边界断言', '无'), null, 'summary 有效 checks 占位放行')
+  // isPlaceholderReason 单字段口径
+  assert.equal(core.isPlaceholderReason('无。'), true, '剥标点后命中占位语')
+  assert.equal(core.isPlaceholderReason('na'), true, 'n/a 剥斜杠归 na')
+  assert.equal(core.isPlaceholderReason(undefined), true, 'undefined 视为空')
+  assert.equal(core.isPlaceholderReason('不合格'), false, '非枚举占位语视为有效文本（可定位深度交给 prompt 引导）')
+})
+
+test('空理由硬门禁③：approved 空概要照常通过；人工通道 task_verify/verify-task 空驳回照常落账（不经此闸）', async () => {
+  // approved 空 summary/checks：闸门只限 rejected
+  const board = mkBoard([mkTask({ id: 'ap1', status: 'verifying' })])
+  const r = await mkRpcHandlers(board).__tools['board_verdict'].execute({ taskId: 'ap1', verdict: 'approved' }, {})
+  assert.equal(r.ok, true); assert.equal(board.tasks[0].status, 'resolved', 'approved 不受空理由闸门影响')
+  // 人工通道 task_verify 工具 rejected 空 comment：人工裁决自负其责，兜底文案仍在
+  const board2 = mkBoard([mkTask({ id: 'mv1', status: 'verifying' })])
+  const r2 = await mkRpcHandlers(board2).__tools['task_verify'].execute({ taskId: 'mv1', verdict: 'rejected' }, {})
+  assert.equal(r2.ok, true, '人工通道不受空理由闸门影响')
+  const t2 = board2.tasks[0]
+  assert.equal(t2.verification.verdict, 'rejected', '人工驳回照常落账')
+  assert.match(t2.messages.find(m => m.kind === 'rejection').text, /驳回方未填写原因/, '人工空驳回的兜底文案保留')
+  // 人工通道 verify-task RPC 同口径（「驳回信息全量带回③」已锁主体行为，此处锁空 comment 不被新闸门误伤）
+  const board3 = mkBoard([mkTask({ id: 'mv2', status: 'verifying' })])
+  const r3 = await mkRpcHandlers(board3)['verify-task']({ taskId: 'mv2', verdict: 'rejected' })
+  assert.equal(r3.ok, true)
+  assert.equal(board3.tasks[0].verification.verdict, 'rejected')
+})
+
+test('空理由硬门禁④：Verifier 文本结算 REJECTED 无有效理由 → 不落账不重派，走 verifyRetries；3 次空理由转人工', async () => {
+  const t = mkTask({ id: 've1', status: 'verifying' })
+  const h = mkVerifierSettleDispatch(mkBoard([t]))
+  await h.dispatch.poolCycle(FULL_SID)
+  assert.ok(t.verifierRun, '已派 Verifier')
+  // 只有结论词、无分段理由（实证形态：整段 REJECTED 文本冒充不了 summary——判定只认解析分段）
+  h.settle('REJECTED: 不合格')
+  await new Promise(function (r) { setTimeout(r, 30) })
+  assert.equal(t.status, 'verifying', '不落账驳回、不回 pending 重派')
+  assert.equal(t.verification, undefined, '零落账：不写 verification')
+  assert.equal(t.messages.filter(m => m && m.kind === 'rejection').length, 0, '零落账：无驳回包')
+  assert.equal(t.verifyRetries, 1, '归入 verifier 输出无效通道：计数 +1')
+  assert.match(t.lastError, /未附可定位理由/, '拒绝原因留卡供排查')
+  // 占位语分段形态（## 测试概要 只写「无」）同样拒——占位语清单对文本分段生效
+  await h.dispatch.poolCycle(FULL_SID) // 上一轮结算已清 verifierRun → 重派
+  assert.ok(t.verifierRun, 'verifyRetries 路径照常重派 Verifier')
+  h.settle('REJECTED: 拒绝\n\n## 测试概要\n无')
+  await new Promise(function (r) { setTimeout(r, 30) })
+  assert.equal(t.verifyRetries, 2, '第 2 次空理由：计数 +1')
+  assert.equal(t.status, 'verifying'); assert.equal(t.verification, undefined)
+  // 第 3 次空理由 → 转人工 escalation（复用既有 verifyRetries>=3 转人工链路）
+  await h.dispatch.poolCycle(FULL_SID)
+  assert.ok(t.verifierRun)
+  h.settle('REJECTED')
+  await new Promise(function (r) { setTimeout(r, 30) })
+  assert.equal(t.verifyRetries, 3, '第 3 次空理由：计数 +1')
+  assert.ok(t.escalation, '转人工：escalation 落卡')
+  assert.match(t.escalation.question, /Verifier 连续 3 次驳回未附可定位理由/)
+  assert.match(t.escalation.question, /请人工验收/, '指向人工复核而非重派')
+  assert.equal(t.status, 'verifying', '状态保持：交付物已完成，等人裁决')
+  assert.equal(t.messages.filter(m => m && m.kind === 'rejection').length, 0, '全程零驳回包落账')
+  // 对照：有效理由文本驳回不受闸门影响（既有「驳回信息全量带回②」已锁，此处锁 3 次重派链未被污染）
+  const t2 = mkTask({ id: 've2', status: 'verifying' })
+  const h2 = mkVerifierSettleDispatch(mkBoard([t2]))
+  await h2.dispatch.poolCycle(FULL_SID)
+  h2.settle('REJECTED: 交付物与验收脚本不符\n\n## 测试概要\nnpm test 未跑通\n\n## 核对项\n- 断言红')
+  assert.equal(await waitRej(t2), true, '有效理由文本驳回照常落驳回包')
+  assert.equal(t2.verifyRetries, undefined, '有效驳回不进重试计数')
+})
+
+test('空理由硬门禁⑤（源码级接线 + prompt 契约）：三通道均接 rejectionReasonErr；工具闸在落账前；Verifier prompt 写明硬门禁', () => {
+  const rpcSrc = readFileSync(new URL('../lib/rpc.mjs', import.meta.url), 'utf8')
+  const settleSrc = readFileSync(new URL('../lib/settle.mjs', import.meta.url), 'utf8')
+  // 工具通道：闸门调用在 verification 落账语句之前（mutate 前拒收 → 零副作用硬保证）
+  assert.ok(rpcSrc.indexOf('rejectionReasonErr(args.summary, args.checks)') > 0, 'board_verdict 接入空理由闸门')
+  assert.ok(rpcSrc.indexOf('rejectionReasonErr(args.summary, args.checks)') < rpcSrc.indexOf("t.verification = { verdict: args.verdict"), '工具闸在落账前（拒收即零副作用）')
+  // 文本通道：正常路径与迟到路径双闸
+  assert.match(settleSrc, /if \(!approved && rejectionReasonErr\(vsecs\.verifySummary, vsecs\.checks\)\)/, 'settleVerifier 正常路径接入')
+  assert.match(settleSrc, /if \(!lapproved && rejectionReasonErr\(lsecs\.verifySummary, lsecs\.checks\)\)/, 'settleVerifier 迟到路径接入')
+  // Verifier prompt 结论契约写明硬门禁（对 Verifier 的正面引导，与程序化闸门双保险）
+  const p = core.buildVerifierPrompt(mkTask({ id: 'tx', status: 'verifying' }), '')
+  assert.match(p, /空理由驳回硬门禁/)
+  assert.match(p, /rejected 必须在 summary 或 checks 至少其一写清可定位原因/)
+  assert.match(p, /approved 不受此限/)
+  // worker prompt 不含 verifier 专属闸门条款（parity：Worker 不需要驳回理由契约）
+  assert.doesNotMatch(core.buildWorkerPrompt(mkTask({ id: 'tx', status: 'pending' }), ''), /空理由驳回硬门禁/)
+})
+
 test('pushRejection: 同事件判重（同时间戳/同前缀不双推）+ 空原因兜底文案', () => {
   const t = { messages: [] }
   assert.equal(core.pushRejection(t, '概要', '核对项全文', 'T1', 'v'), true)
@@ -7200,6 +7332,61 @@ test('判档/pipeline 同源落三处：Team 注入位 + task_create 工具描�
     assert.ok(p.includes(s), '拆解官判档文案缺：' + s)
   }
   assert.ok(!p.includes('常规模块改动（缺省）'), '拆解官旧「缺省」引力井必须消灭')
+})
+
+// ===== 派发后静默等回执（task-mx4m4sez，用户 2026-12-01）：提示契约双面锁定，调度/通知零改动 =====
+// 用户原话：「不用主动等啊，派发卡片不要主动挂起，静默等回执就行，这个也加到 create task 的提示词中吧」。
+// 病灶：主窗口建卡/发布后主动 wait_agent / 挂起，或轮询 task_context、task_list 等回执——把主会话钉死在
+// 等待上（用户新指令与下一张卡规划全被堵住），而回执本来就由看板异步主动送达，不需要谁去守。
+// 本族断言把两处文案的同一句话焊死（单边改动当场红），并锁住「不是结束整个会话」这层语义——
+// 否则主窗口会用「收尾结束」来逃逸等待，等于换个姿势违背同一条纪律。
+const HANDOFF_CORE = '不主动 wait_agent、不挂起等待回执，也不为等进度轮询 task_context/task_list'
+const HANDOFF_SEND = '完成/阻塞/歧义由看板回执主动送达，收到再处理'
+
+test('派发后静默等回执①：task_create 工具描述含交还约定（真注册出来的 description，不猜源码）', () => {
+  const tc = mkRpcHandlers(mkBoard([])).__tools['task_create']
+  assert.match(tc.description, /建卡\/发布后立即交还当前会话/)
+  assert.ok(tc.description.includes(HANDOFF_CORE), 'task_create 描述缺「不主动 wait_agent/不轮询」纪律')
+  assert.ok(tc.description.includes(HANDOFF_SEND), 'task_create 描述缺「回执主动送达，收到再处理」')
+  // 只做尾部追加：既有粒度/判档/pipeline 契约逐字仍在（新段不挤掉老提示）
+  assert.ok(tc.description.includes(TASK_SIZE_CONTRACT))
+  assert.ok(tc.description.includes(PIPELINE_SCENE_CONTRACT))
+})
+
+test('派发后静默等回执②：Team 主窗口提示词含同款纪律 +「不是结束整个会话」+ 禁止 wait_agent 等回执', () => {
+  const SID = FULL_SID
+  const board = Object.assign(mkBoard([]), { ownerSession: SID, teamMode: true })
+  const env = mkTeamSectionEnv(board, async function () { return board }, false)
+  env.state.teamModeCache[SID] = true // 直接落键后取真实组装文本（与 epicSplit① 同款「真跑一次 section」口径）
+  const on = env.sec.text({ agent: { id: SID } })
+  assert.ok(dispatchMod.TEAM_HANDOFF_RULE, 'dispatch 侧 TEAM_HANDOFF_RULE 常量已导出')
+  assert.ok(on.includes(dispatchMod.TEAM_HANDOFF_RULE), 'Team 注入含交还约定段')
+  assert.match(on, /建卡\/发布后立即交还当前会话/)
+  assert.ok(on.includes(HANDOFF_CORE), 'Team 注入缺「不主动 wait_agent/不轮询」纪律')
+  assert.ok(on.includes(HANDOFF_SEND), 'Team 注入缺「回执主动送达，收到再处理」')
+  // 交还 ≠ 结束整个会话（否则主窗口会用「收尾」逃逸等待，换姿势违背同一条纪律）
+  assert.match(on, /「交还当前会话」不是结束整个会话/)
+  assert.match(on, /继续服务用户、处理其他独立工作或规划下一张卡/)
+  assert.match(on, /禁止用 wait_agent \/ 轮询等回执/)
+  // 位置：第 5 条之后、第 6 条（epicSplit 门禁出口）之前——编号 1~5 连续不被切断
+  assert.ok(on.indexOf(dispatchMod.TEAM_HANDOFF_RULE) > on.indexOf('5. Team 模式下 task_create 默认建为草稿'))
+  assert.ok(on.indexOf(dispatchMod.TEAM_HANDOFF_RULE) < on.indexOf(TEAM_SPLIT_RULE), '交还约定排在第 6 条之前')
+})
+
+test('派发后静默等回执③：两处文案同一句话（防单边漂移）+ 与 epicSplit 正交 + 调度/通知零消费', () => {
+  const dsp = readFileSync(new URL('../lib/dispatch.mjs', import.meta.url), 'utf8')
+  const tc = mkRpcHandlers(mkBoard([])).__tools['task_create']
+  assert.ok(dsp.includes("export var TEAM_HANDOFF_RULE = '"))
+  // 两处同一句核心文案：改一边忘另一边当场红（双面锁定）
+  assert.ok(tc.description.includes(HANDOFF_CORE))
+  assert.ok(dispatchMod.TEAM_HANDOFF_RULE.includes(HANDOFF_CORE))
+  // 与 epicSplit 正交：常量不进 splitRuleOf 门禁出口（关掉拆分引导也照样注入），注入点唯一
+  assert.ok(!splitRuleOf(true).includes(dispatchMod.TEAM_HANDOFF_RULE))
+  assert.ok(!splitRuleOf(false).includes(dispatchMod.TEAM_HANDOFF_RULE))
+  const uses = dsp.split('\n').filter((l) => l.includes('TEAM_HANDOFF_RULE') && !/export var TEAM_HANDOFF_RULE/.test(l))
+  assert.equal(uses.length, 1, '除定义外只有 Team 注入一个消费点（调度/通知/结算不消费）')
+  assert.ok(/\+ TEAM_HANDOFF_RULE \+ splitRuleOf/.test(uses[0]), '注入点紧跟第 5 条、位于 splitRuleOf 之前')
+  assert.ok(hostSrc().includes('TEAM_HANDOFF_RULE + splitRuleOf(epicSplitOn(String(agent.id)))'))
 })
 
 test('withSplitHint: epicSplit=false 不附 suggestSplit（与未命中同形），缺省/true 零变化', () => {

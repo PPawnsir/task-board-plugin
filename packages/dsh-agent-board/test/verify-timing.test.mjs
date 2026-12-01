@@ -256,6 +256,47 @@ test('③④ settleVerifier 迟到：主窗口抢批 resolved 后 Verifier 迟�
   assert.equal(t.status, 'resolved')
 })
 
+// ===== 空理由硬门禁 × 迟到落账（task-mx4lc7ob，反馈 n-mx4c1wt8rbs0）=====
+// 迟到驳回触发的是 err 级通知（🚨 迟到驳回）——空理由落 lateVerdict 只会拿占位文案骚扰主窗口，
+// 双通道（工具 board_verdict / 文本 settleVerifier）的迟到分支同样拒收空理由 rejected。
+test('迟到×空理由①（工具）：已 resolved 卡上 board_verdict rejected 空理由 → 拒收，不落 lateVerdict 零通知', async () => {
+  const board = mkBoard([mkTask({ id: 'lr1', status: 'resolved', verifiedAt: '2026-01-01T00:01:00Z' })])
+  const h = mkRpcHarness(board, {})
+  const r = await h.__tools['board_verdict'].execute({ taskId: 'lr1', verdict: 'rejected' }, {})
+  assert.equal(r.ok, false)
+  assert.match(r.error, /rejected 必须附带可定位的驳回原因/, '拒收指引同正常路径')
+  const t = board.tasks[0]
+  assert.equal(t.status, 'resolved', '状态不动')
+  assert.equal(t.lateVerdict, undefined, '零落账：不落 lateVerdict')
+  assert.equal(t.verification, undefined, '零落账：不补建 verification')
+  assert.deepEqual(h.__lateRejects, [], '零通知：不投迟到驳回')
+  assert.equal(h.__state.poolHealth[FULL_SID], undefined, '零通知：去重指纹也未写')
+  // 占位语同拒；补写有效理由后重调 → 迟到落账照常（与既有迟到行为零冲突）
+  const r2 = await h.__tools['board_verdict'].execute({ taskId: 'lr1', verdict: 'rejected', summary: 'none', checks: '未填写' }, {})
+  assert.equal(r2.ok, false); assert.equal(t.lateVerdict, undefined, '占位语迟到同样零落账')
+  const r3 = await h.__tools['board_verdict'].execute({ taskId: 'lr1', verdict: 'rejected', summary: '复跑发现验收脚本未过', checks: '## 核对项\n- npm test 红' }, {})
+  assert.equal(r3.ok, true); assert.equal(r3.late, true, '补写后迟到落账照常')
+  assert.equal(t.lateVerdict.verdict, 'rejected')
+  assert.equal(h.__lateRejects.length, 1, '有效理由的迟到驳回通知照投')
+})
+
+test('迟到×空理由②（文本）：主窗口抢批 resolved 后 Verifier 迟到 REJECTED 无分段理由 → 不落 lateVerdict 零通知', async () => {
+  const t = mkTask({ id: 'ls1', status: 'verifying' })
+  const board = mkBoard([t])
+  const h = mkSettleHarness(board)
+  await h.dispatch.poolCycle(FULL_SID)
+  assert.equal(t.verifierRun, 'run-v1')
+  t.status = 'resolved'; t.verifiedAt = '2026-01-01T00:01:00Z'; t.verifiedBy = 'tester'
+  // 只有结论词、无 ## 测试概要 / ## 核对项 分段——整段文本冒充不了理由，迟到分支零落账
+  h.settle('REJECTED: 不合格')
+  await new Promise(function (r) { setTimeout(r, 50) })
+  assert.equal(t.lateVerdict, undefined, '迟到空理由不落 lateVerdict')
+  assert.deepEqual(h.lateRejects, [], '零通知：不投迟到驳回')
+  assert.equal(h.state.poolHealth[FULL_SID].lateRejectNote, undefined, '零通知：healthHint 未写（poolHealth 本体是运行时健康数据，只查通知锚点）')
+  assert.equal(h.state.poolHealth[FULL_SID].lastLateNotice, undefined, '零通知：去重指纹未写')
+  assert.equal(t.status, 'resolved', '状态不被空理由迟到结论改写')
+})
+
 test('settleVerifier 迟到落账：工具通道已落账（verification.by === rec.id）→ 不重复落 lateVerdict', async () => {
   const t = mkTask({ id: 's2', status: 'verifying' })
   const board = mkBoard([t])

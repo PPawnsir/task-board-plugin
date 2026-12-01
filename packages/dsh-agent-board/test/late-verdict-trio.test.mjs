@@ -128,6 +128,54 @@ test('④ rejected 迟到（卡已 approved）：维持 err 级「🚨 迟到驳
   assert.match(sent[0].content[0].text, /🚨 \[任务看板\] 迟到驳回：r1 你批早了但 Verifier 验出红的/)
 })
 
+// ===== 空理由驳回硬门禁（task-mx4lc7ob，反馈 n-mx4c1wt8rbs0）× 迟到通道 =====
+// 与三连根修①同形：拒收带指引、零落账零通知；占位语同拒；人工通道不经此闸。
+test('⑥ 空理由 rejected（verifying 与已落定卡双口径）：拒收带指引，零落账零通知；人工通道不受影响', async () => {
+  // verifying 卡：空 summary/checks + 占位语逐个拒收
+  const b1 = mkBoard([mkTask({ id: 'er1', status: 'verifying', rejectCount: 1 })])
+  const h1 = mkHarness(b1)
+  const cases = [
+    { summary: '', checks: '' },
+    { summary: '  ', checks: undefined },
+    { summary: '无', checks: '暂无' },
+    { summary: '无测试概要', checks: '未填写' },
+    { summary: 'none', checks: 'N/A' },
+  ]
+  for (const c of cases) {
+    const r = await h1.tools['board_verdict'].execute({ taskId: 'er1', verdict: 'rejected', summary: c.summary, checks: c.checks }, {})
+    assert.equal(r.ok, false, '空/占位理由拒收: ' + JSON.stringify(c))
+    assert.match(r.error, /可定位的驳回原因/)
+  }
+  const t1 = b1.tasks[0]
+  assert.equal(t1.status, 'verifying', '状态不动（不重派）')
+  assert.equal(t1.verification, undefined, '零落账：无 verification')
+  assert.equal(t1.rejectCount, 1, '驳回计数不动')
+  assert.equal(t1.messages.length, 0, '零落账：无驳回包')
+  assert.equal(t1.history.length, 0, '零落账：history 不新增')
+  // 已落定卡（迟到分支）同口径拒收：迟到驳回是 err 级通知，空理由不落 lateVerdict 不骚扰主窗口
+  const b2 = mkBoard([mkTask({ id: 'er2', status: 'resolved', resolvedAt: '2026-01-01T00:01:00Z' })])
+  const h2 = mkHarness(b2)
+  const r2 = await h2.tools['board_verdict'].execute({ taskId: 'er2', verdict: 'rejected' }, {})
+  assert.equal(r2.ok, false)
+  assert.equal(b2.tasks[0].lateVerdict, undefined, '迟到空理由不落 lateVerdict')
+  assert.deepEqual(h2.calls.lateRejects, [], '零迟到驳回通知')
+  assert.deepEqual(h2.calls.lateApproves, [], '零迟到复核通知')
+  assert.equal(h2.state.poolHealth[FULL_SID], undefined, '零通知：指纹未写')
+  // 人工通道不受此闸（主窗口裁决自负其责，空 comment 兜底文案仍在）
+  const b3 = mkBoard([mkTask({ id: 'er3', status: 'verifying' })])
+  const h3 = mkHarness(b3)
+  const r3 = await h3.tools['task_verify'].execute({ taskId: 'er3', verdict: 'rejected' }, {})
+  assert.equal(r3.ok, true, '人工通道空 comment 驳回照常')
+  const t3 = b3.tasks[0]
+  assert.equal(t3.verification.verdict, 'rejected')
+  assert.match(t3.messages.find(m => m.kind === 'rejection').text, /驳回方未填写原因/, '人工空驳回兜底文案保留')
+  // 补写有效理由后 Verifier 通道恢复放行（拒收不锁死后续提交）
+  const r4 = await h1.tools['board_verdict'].execute({ taskId: 'er1', verdict: 'rejected', summary: '验收脚本失败：npm test 红（test/core.test.mjs:3014 断言不符）' }, {})
+  assert.equal(r4.ok, true, '补写后放行')
+  assert.equal(t1.rejectCount, 2, '驳回计数此时才 +1')
+  assert.equal(t1.messages.filter(m => m.kind === 'rejection').length, 1, '驳回包正常落账')
+})
+
 // ===== ⑤ health banner 只 rejected 亮 =====
 test('⑤ health err banner：lateRejectNote 只在 rejected 路径出现，computeRuntimeHealthHints 如实透出', () => {
   // 无 lateRejectNote（approved 迟到的盘面）→ 无迟到 banner

@@ -1182,6 +1182,41 @@ export function verdictErr(verdict) {
   if (verdict === 'approved' || verdict === 'rejected') return null
   return 'verdict 必须是 approved 或 rejected（收到：' + String(verdict) + '），请带正确字段重调'
 }
+
+// ===== 驳回理由硬门禁（task-mx4lc7ob，反馈 n-mx4c1wt8rbs0）=====
+// 事故实证：Verifier 空理由驳回（board_verdict 只带 {taskId, verdict:'rejected'}，summary/checks 全空）
+// 直接落账成占位文案「驳回方未填写原因」并整卡重派（task-mx49p0j7 连续两次、task-mx4d9lh3 复发）——
+// 下一任 Worker 拿不到任何可定位返工信息，只能盲改重交，循环空烧。
+// 修法：rejected 的有效理由判定共享给工具（board_verdict）/文本（settleVerifier）/迟到三通道：
+// summary 与 checks 至少其一含「非空、非纯空白/标点、非占位语」的文本才放行落账驳回；无有效理由 →
+// 工具拒收（ok:false 带补写指引，零落账零通知零重派）、文本通道归入 verifier 输出无效
+// （verifyRetries 计数/3 次转人工）、迟到结论不落 lateVerdict（迟到驳回触发 err 级通知，空理由
+// 不该落账更不该骚扰主窗口）。approved 不限（空 summary/checks 的通过照常落账）；主窗口
+// task_verify/verify-task 人工通道不经此闸（人工裁决自负其责，rejectionText 的空原因兜底文案对
+// 人工驳回仍在）。程序化闸门只拦「明显空/占位」；「可定位」的深度（失败命令/断言/文件:行号/
+// 实际vs预期）由 buildVerifierPrompt 结论契约 + board_verdict 工具描述引导，双保险。
+var REJECT_PLACEHOLDER_BARES = ['无', '没有', '暂无', '无测试概要', '无概要', '无原因', '无理由', '无说明', '未填写', '未填', '未提供', '未填原因', '未写', '空', '略', 'none', 'na', 'nil', 'null', 'nothing', 'unknown', 'unset', 'empty']
+// 剥离空白与一切标点/符号（只保留字母数字与 CJK），用于占位语归一比对：
+// 'n/a'→'na'、'N/A'→'na'、'无。'→'无'、'- ??? -'→''（纯标点归空即占位）。
+function bareReasonText(s) {
+  return String(s == null ? '' : s).toLowerCase().replace(/[^0-9a-z\u4e00-\u9fff]+/g, '')
+}
+// 单字段是否为占位（空/纯空白/纯标点/枚举占位语）。这是「单字段」判定：
+// summary 与 checks 只要其一非占位即视为有效理由（见 rejectionReasonErr）。
+export function isPlaceholderReason(s) {
+  var bare = bareReasonText(s)
+  if (!bare) return true
+  for (var i = 0; i < REJECT_PLACEHOLDER_BARES.length; i++) { if (bare === REJECT_PLACEHOLDER_BARES[i]) return true }
+  return false
+}
+// rejected 有效理由闸门（与 verdictErr 同形：null=放行，错误串=拒收带指引）。
+// 工具通道（board_verdict）在 mutate 前调用——拒收即零副作用，Verifier 可在同一 run 补写后重调；
+// 文本通道（settleVerifier）在解析分段后调用——只认 ## 测试概要 / ## 核对项 分段，整段 REJECTED
+// 文本（必然含结论词）冒充不了理由；迟到路径（rpc late 分支 / settle 迟到分支）同样调用。
+export function rejectionReasonErr(summary, checks) {
+  if (!isPlaceholderReason(summary) || !isPlaceholderReason(checks)) return null
+  return 'rejected 必须附带可定位的驳回原因（summary 或 checks 至少其一）：失败命令与真实输出、未过的断言、相关文件:行号、或实际 vs 预期差距。空文本、纯标点或占位语（无/暂无/未填写/none/n/a 等）不予落账、不重派——请在同一 run 补写完整理由后重新提交。'
+}
 // 迟到通知同指纹去重（三连根修③）：指纹 = taskId+by+verdict，rpc/dispatch 两调用点共用，
 // 存 poolHealth[sid].lastLateNotice（sticky 内存级，host 重启自然清）——同指纹二次落账零重复通知。
 export function lateNoticeFp(t) {
@@ -1481,7 +1516,7 @@ export function buildVerifierPrompt(t, pack, userGuide) {
   // 档位自修正（task-mvnesb3j）：验收中发现的档位误判同样值得修正——影响驳回重派的下一任 Worker 档位。
   // Verifier 侧通道=board_report（kind=progress，sizeHint=light/standard/heavy）：verifying 态受理，双留痕审计。
   p += '\n档位自修正：发现卡的力度档判定明显失误时可用 board_report（kind=progress，sizeHint=light/standard/heavy）修正（影响后续重派档位）。'
-  p += '\n\n结论契约（双模，工具优先）：\n1. 优先调用 board_verdict 工具（taskId=' + t.id + ', verdict=approved/rejected, summary=测试概要, checks=逐条核对证据含行号）。\n2. 工具不可用则首行 APPROVED: <结论> 或 REJECTED: <结论>，然后 ## 测试概要 / ## 核对项 分段。'
+  p += '\n\n结论契约（双模，工具优先）：\n1. 优先调用 board_verdict 工具（taskId=' + t.id + ', verdict=approved/rejected, summary=测试概要, checks=逐条核对证据含行号）。\n2. 工具不可用则首行 APPROVED: <结论> 或 REJECTED: <结论>，然后 ## 测试概要 / ## 核对项 分段。\n3. 空理由驳回硬门禁：rejected 必须在 summary 或 checks 至少其一写清可定位原因（失败命令与真实输出、未过的断言、文件:行号、实际 vs 预期差距）；空文本/纯标点/占位语（无、暂无、未填写、none 等）会被拒收——不落账、不重派（文本通道同理，只有结论词的 REJECTED 不算有效结论），请在同一 run 补写完整理由后重新提交。approved 不受此限。'
   // 自测指南段（verifyUserGuide 开关门禁，缺省开）：整段追加在 prompt 末尾；关掉 = 逐字无此段（省 token），
   // 落账侧（settleVerifier/board_verdict）同开关门禁——关时即使输出带了段也不挂 userTest 字段。
   if (userGuide !== false) p += USER_GUIDE_CONTRACT

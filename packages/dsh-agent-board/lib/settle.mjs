@@ -18,7 +18,7 @@ import { findRunLog, readLogBytes, readLogFrames, readRunUsage } from './usage.m
 import { applyDecomposeProposal, pushRejectLesson } from './policy.mjs'
 import { modelKey } from './model-health.mjs'
 import { isHungKillFailure, HUNG_CIRCUIT_WHY } from './hung.mjs'
-const { outputText, cfg, ah, parseSections, resolveApply, verifyApply, lateVerdictApply, lateNoticeFp, pushRejection, applyHookSettle, hookOn } = core
+const { outputText, cfg, ah, parseSections, resolveApply, verifyApply, lateVerdictApply, rejectionReasonErr, lateNoticeFp, pushRejection, applyHookSettle, hookOn } = core
 
 export function createSettle(opts) {
     var state = opts.state, ctx = opts.ctx, runsFor = opts.runsFor, mutateLocked = opts.mutateLocked
@@ -487,6 +487,10 @@ export function createSettle(opts) {
             if (failed || !lvm) return { task: t, already: true } // 无有效结论，不落 late
             var lapproved = lvm[1].toUpperCase() === 'APPROVED'
             var lsecs = parseSections(ltrim)
+            // 空理由硬闸门（task-mx4lc7ob）：迟到 REJECTED 同样要有据可查——无有效理由不落 lateVerdict
+            //（迟到驳回触发 err 级通知，空理由落账只会骚扰主窗口），按 already 静默收尾。
+            // 判定只认解析出的分段（lsecs），不用 ltrim 整段兜底冒充理由（与正常路径同口径）。
+            if (!lapproved && rejectionReasonErr(lsecs.verifySummary, lsecs.checks)) return { task: t, already: true }
             var lr = lateVerdictApply(t, lapproved ? 'approved' : 'rejected', lsecs.verifySummary || ltrim.slice(0, 600), lsecs.checks || '', lsecs.userTest, new Date().toISOString(), String(rec.id), cfg(d).verifyUserGuide)
             if (lr && lr.invalid) return { task: t, already: true } // 三连根修①：非法 verdict 零落账（防御——本路径 verdict 恒来自正则解析）
             return { task: t, late: true, lateRejected: lr.lateRejected && lr.wasApproved }
@@ -516,6 +520,17 @@ export function createSettle(opts) {
         }
         var approved = vm[1].toUpperCase() === 'APPROVED'
         var vsecs = parseSections(trimmed)
+        // 空理由硬闸门（task-mx4lc7ob，反馈 n-mx4c1wt8rbs0）：REJECTED 但解析出的 verifySummary/checks
+        // 均无有效理由 → 与「未给出有效结论」同通道（verifyRetries 计数，>=3 转人工验收），不得落账驳回、
+        // 不得重派。判定只认 ## 测试概要 / ## 核对项 分段——整段 REJECTED 文本（必然含结论词）冒充不了
+        // 理由；summary 的 trimmed 兜底只发生在 checks 有效时（真实输出文本，非编造）。
+        if (!approved && rejectionReasonErr(vsecs.verifySummary, vsecs.checks)) {
+          t.lastError = 'verifier 驳回未附可定位理由（summary/checks 为空或占位），已拒绝落账驳回'.slice(0, 300)
+          t.verifyRetries = (t.verifyRetries || 0) + 1
+          if (t.verifyRetries >= 3) { t.escalation = { question: 'Verifier 连续 ' + t.verifyRetries + ' 次驳回未附可定位理由。交付物已完成，请人工验收：看板详情页直接通过/驳回，或 task_verify 裁决。', at: new Date().toISOString(), by: 'system' }; ah(t, 'verifying', 'verifying', 'system', 'verifier 反复空理由驳回，转人工验收'); return { task: t, escalated: true } }
+          ah(t, 'verifying', 'verifying', 'system', 'verifier 驳回未附理由，已拒绝落账，重新排队审查 (' + t.verifyRetries + '/3)')
+          return { task: t, retry: true }
+        }
         delete t.stuckSince; delete t.verifyRetries; delete t.lastError // 成功给出结论：卡死标记/重试计数/最近失败原因一并清除
         t.verification = { verdict: approved ? 'approved' : 'rejected', summary: vsecs.verifySummary || trimmed.slice(0, 600), checks: vsecs.checks || '', at: new Date().toISOString(), by: String(rec.id) }
         // 自测指南落账（verifyUserGuide 开关门禁，task-muxyyvg0）：开关开且解析出「## 自测指南」段才挂
