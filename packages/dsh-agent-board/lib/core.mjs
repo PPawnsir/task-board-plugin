@@ -946,6 +946,10 @@ export function hookSetState(p, phase, state, actor, note) {
 //   ok=false  pre/post → 该点位 state='failed' + epic 转 blocked + escalation 挂卡（歧义上报：
 //              重试/跳过/放弃，由主窗口裁决），绝不自动重试——故障 hook 反复重跑只会烧钱。
 // 幂等：点位已 done、或 epic 已有未裁决 escalation 时返回 { already: true }，不覆盖不改状态。
+// 结论持久化（task-mx6k9iua Step2）：无论成败，hook 的最终输出都留在点位上（output/endedAt）；
+// 成功另落一条卡 messages（kind 'hook'，截断 1200），失败分支的输出已随 escalation.question 全文
+// 进卡不重复记。成功 pre 不额外制造「任务完成」回执（settleHook 只对 blocked/收口发通知），
+// 但结论可经 task_context / 详情页 messages 查到——hook 白跑一趟无从考证的旧形状到此为止。
 export function applyHookSettle(d, epicId, phase, ok, output, runId, errText) {
   var p = d.tasks.find(function (x) { return x.id === epicId })
   if (!p) return null
@@ -955,6 +959,10 @@ export function applyHookSettle(d, epicId, phase, ok, output, runId, errText) {
   if (p.escalation) { h.runId = null; delete h.pending; return { task: p, already: true } }
   h.runId = null
   delete h.pending
+  var hookEndedAt = new Date().toISOString()
+  var hookOut = String(output || '').slice(0, 1200)
+  h.output = hookOut
+  h.endedAt = hookEndedAt
   if (!ok) {
     var why = String(errText || '').slice(0, 150) || '未给出有效结论'
     hookSetState(p, phase, 'failed', String(runId), 'hook run 失败')
@@ -972,6 +980,10 @@ export function applyHookSettle(d, epicId, phase, ok, output, runId, errText) {
     return { task: p, blocked: true }
   }
   hookSetState(p, phase, 'done', String(runId), 'hook run 完成')
+  // 成功结论落卡 messages（task-mx6k9iua Step2）：这是 pre 成功后唯一的「结论可查」通道——
+  // 不发完成回执（避免「任务完成」误导），但 task_context / 详情页都能看到 agent 到底说了什么。
+  if (!Array.isArray(p.messages)) p.messages = []
+  p.messages.push({ kind: 'hook', text: '✅ hooks.' + phase + '（' + (phase === 'pre' ? '前置准备' : '收口') + '）完成（run ' + String(runId) + '）' + (hookOut ? '，agent 输出（截断）：\n' + hookOut : ''), at: hookEndedAt, by: String(runId) })
   if (phase === 'post') {
     var from = p.status
     p.status = 'verifying'

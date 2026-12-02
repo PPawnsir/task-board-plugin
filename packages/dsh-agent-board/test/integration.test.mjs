@@ -11,6 +11,9 @@
 //   等锁自动复工（hold 撞锁落 waitingLock → 持锁卡 resolved 自动解冻重派；手动解冻优先；非冲突 hold 不受影响）
 //   目录glob计划零误报 + 27 项扩权原子全落（s2，task-mx3p5zum）：a/**/*.py 直接/嵌套子文件全合规 +
 //   expandTouches 27 项无静默截断 + 可观测字段
+//   运行态 update-task 零副作用（v，task-mx6k8xtk，反馈 n-mx6jxuoqx1ku）：锁内全量 preflight——
+//   touches/dependsOn/publish/hooks 可失败校验全部前移到任何字段写入之前，in-progress/verifying 一次
+//   误带空字段全量 update 被拒后整卡磁盘回读零变化，合法 update 通道不伤
 // 九场景全部跑在「真实 index.mjs apply(mockCtx)」上（卡1 harness），不改生产代码；
 // 每用例独立 mockCtx + 独立临时 HOME，互不污染（HOME env 是进程级，顶层用例默认串行，严禁并行）。
 //
@@ -1401,5 +1404,53 @@ test('集成u·等锁自动复工：hold 撞锁落 waitingLock→持锁卡 resol
     assert.equal(rep2.ok, true)
     await env.clock.advance(50)
     await env.waitFor(function () { var x = env.task('task-u3'); return x && x.status === 'in-progress' ? x : null }, 'u2 resolved → u3 放行', W)
+  } finally { await env.cleanup() }
+})
+
+// ===== 场景 v：运行态 update-task 校验失败零副作用（反馈 n-mx6jxuoqx1ku，task-mx6k8xtk）=====
+// 事故复刻（行为级·真 store 持久化面）：in-progress 卡一次误带空字段全量 update-task
+//（description=''+title=''+cwd=''+dependsOn=[]+contextFiles=[]+touches=[]）→ ok:false（touches 运行态
+// 拒写）后，从磁盘回读整卡深比较必须逐字不变——修复前 title/description/cwd 已先写入，而 mutateLocked
+// 对非 null 返回（含 ok:false）一律 wt 整板落盘，description 被部分清空持久化。再验 verifying 第二形态
+// 与修复后合法 update 通道不受影响（人工修正能力保持）。
+test('集成v·运行态update-task零副作用：in-progress/verifying 整卡不变，合法 update 通道不伤', async () => {
+  var env = createMockCtx()
+  var W = 15000
+  try {
+    plugin.apply(env.ctx)
+    // ===== ① in-progress 事故复刻：full 档卡派发落座后打全量误带入参 =====
+    await createTask(env, 'task-z1', { pipeline: 'full', acceptance: 'npm test' })
+    await env.clock.advance(50)
+    await env.waitFor(function () { return env.continuables.length >= 1 }, 'worker spawn', W)
+    await env.waitFor(function () { var x = env.task('task-z1'); return x && x.status === 'in-progress' && x.claimedBy ? x : null }, 'z1 落卡 in-progress', W)
+    await new Promise(function (r) { setTimeout(r, 150) }) // spawn 链尾留档写盘静默窗（场景 r 同款纪律）
+    var before1 = JSON.parse(JSON.stringify(env.task('task-z1')))
+    var bad1 = await env.rpc('update-task', { sessionId: env.sid, taskId: 'task-z1', description: '', title: '', cwd: '', dependsOn: [], contextFiles: [], touches: [] })
+    assert.equal(bad1.ok, false)
+    assert.match(bad1.error, /待任务落定后再修正/)
+    assert.deepEqual(env.task('task-z1'), before1, '事故复刻：ok:false 后整卡（含 history/messages/runs）磁盘回读零变化')
+    // 工具通道同口径（事故实际发生面）：同一批入参同样拒绝且零写入
+    var badTool = await env.tools.get('task_update').execute({ taskId: 'task-z1', description: '', title: '', cwd: '', dependsOn: [], contextFiles: [], touches: [] })
+    assert.equal(badTool.ok, false)
+    assert.match(badTool.error, /待任务落定后再修正/)
+    assert.deepEqual(env.task('task-z1'), before1, '工具通道拒绝后整卡仍零副作用')
+    // 合法 update 通道不伤：运行中卡普通字段修正照常成功（主窗口纠错能力保持）
+    var ok1 = await env.rpc('update-task', { sessionId: env.sid, taskId: 'task-z1', description: '主窗口修正后的验收说明', priority: 'high' })
+    assert.equal(ok1.ok, true)
+    var t1 = env.task('task-z1')
+    assert.equal(t1.description, '主窗口修正后的验收说明')
+    assert.equal(t1.priority, 'high')
+    // ===== ② verifying 第二形态：上报完成 → verifier 落座后同口径复刻 =====
+    var rep = await env.tools.get('board_report').execute({ taskId: 'task-z1', kind: 'complete', summary: 'z1 交付', changes: '改了 z1', selfTest: 'npm test 全绿', diffStat: '' })
+    assert.equal(rep.task.status, 'verifying', 'full 档上报完成 → verifying')
+    await env.clock.advance(50)
+    var vrun = await env.waitFor(function () { return env.lastRun('verifier:task-z1') }, 'verifier spawn', W)
+    await env.waitFor(function () { var x = env.task('task-z1'); return x && x.verifierRun === vrun.id ? x : null }, 'verifierRun 占位换成真实 run id', W)
+    await new Promise(function (r) { setTimeout(r, 150) }) // 占位换写链尾静默窗
+    var before2 = JSON.parse(JSON.stringify(env.task('task-z1')))
+    var bad2 = await env.rpc('update-task', { sessionId: env.sid, taskId: 'task-z1', description: '', title: '', dependsOn: [], contextFiles: [], touches: [] })
+    assert.equal(bad2.ok, false)
+    assert.match(bad2.error, /待任务落定后再修正/)
+    assert.deepEqual(env.task('task-z1'), before2, 'verifying 整卡零副作用')
   } finally { await env.cleanup() }
 })

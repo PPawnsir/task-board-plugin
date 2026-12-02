@@ -1061,7 +1061,13 @@ export function createSettle(opts) {
         if (t.verifierRun && t.verifierRun !== 'spawn-pending' && String(t.verifierRun) !== String(rec.id)) return false
         return true
       }
-      if (rec.role === 'hook-pre') return t.status === 'in-progress' && hookOn(t, 'pre') && t.hooks.pre.state === 'running'
+      // hook-pre（task-mx6k9iua，反馈 n-mx6ey0wmh1y1）：pending 与 in-progress 都是合法宿主状态——
+      // pre hook 的合法触发面就是「已发布待派 / 手动认领中」两态（与 poolCycle③ 的状态门禁同口径）。
+      // 旧口径只认 in-progress：pending Epic 上真在跑的 hook-pre 会被这里判死回收 → rec 摘除 → 迟到的
+      // 真结算被 settled 旗挡下（hook agent 结论整体丢失）→ state 卡 running 等死占位回收退 idle 再重
+      // spawn，正是活体实证的「每两分钟空转、run 1s incomplete」。draft/resolved/archived/cancelled/
+      // blocked 一律不 live：卡已不在可调度面（spawn 门禁不会再启动新 run），残留 rec 按幽灵回收正确。
+      if (rec.role === 'hook-pre') return (t.status === 'pending' || t.status === 'in-progress') && hookOn(t, 'pre') && t.hooks.pre.state === 'running'
       if (rec.role === 'hook-post') return t.status === 'in-progress' && hookOn(t, 'post') && t.hooks.post.state === 'running'
       // 拆解官（task-mvnenrwk）：挂在 draft/pending 源卡上且全程不动卡面状态——源卡仍在草稿/待办即真在跑；
       // 卡被删除/翻走（如人工强制派发进 in-progress）→ 表项失效，按幽灵回收（迟到结算被 settled 旗挡下）。

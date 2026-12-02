@@ -1880,12 +1880,17 @@ export function createDispatch(ctx, state, deps) {
         // pre：候选被 pickDispatch 的 preHookGate 拦下时，本轮不派子任务——这里改 spawn hook-pre run。
         // 触发条件用状态机本身（state='idle' 即「已声明且从未跑过」，重启后从卡上原样恢复，不靠内存标记）；
         // state='running' 说明已有 hook run 在跑（幂等，同一 epic 同时最多一条），'done'/'failed' 都轮不到这里。
+        // 状态门禁（task-mx6k9iua，反馈 n-mx6ey0wmh1y1）：只允许 pending/in-progress 宿主调度——draft Epic
+        // 上声明「未来才用」的 pre hook 旧形状会照常 spawn，起跑后 recIsLive 只认 in-progress 又把 rec 按卡面
+        // 证据判死回收（hook agent 的结论整体被 settled 旗丢弃），state 卡 running 等下方①的 2min 死占位
+        // 回收退回 idle 后再重 spawn = 每两分钟一次空转烧钱（活体实证 task-mx6cvul9）。resolved/archived/
+        // cancelled/blocked 同理不在可调度面，一律不启动。draft 不启动，发布（→pending）后才真正开跑。
         // post：子任务全部了结时 core.maybeAutoCloseParent 不直接转 verifying，只置 hooks.post.pending
         // 标记；本轮在这里看到标记就 spawn hook-post run（无活跃子任务时也能被下一次心跳收走）。
         try {
           d.tasks.forEach(function (t) {
             try {
-              if (hookOn(t, 'pre') && t.hooks.pre.state === 'idle' && !runs[t.id]) {
+              if ((t.status === 'pending' || t.status === 'in-progress') && hookOn(t, 'pre') && t.hooks.pre.state === 'idle' && !runs[t.id]) {
                 hookSetState(t, 'pre', 'running', 'system', '派发前置 hook run')
                 t.hooks.pre.runAt = new Date().toISOString() // 死占位回收的时间基准（见①）
                 toSpawn.push({ role: 'hook-pre', t: t })

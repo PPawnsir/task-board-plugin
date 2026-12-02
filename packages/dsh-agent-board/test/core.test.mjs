@@ -4478,6 +4478,39 @@ test('applyHookSettle 接线②：post 失败 → failed + blocked + 歧义；�
   assert.equal(core.applyHookSettle(mkBoard([]), 'ghost', 'pre', true, '', 'r', ''), null)
 })
 
+// ===== task-mx6k9iua Step2：hook 结论持久化（反馈 n-mx6ey0wmh1y1 的「hook 白跑一趟无从考证」）=====
+test('applyHookSettle 结论持久化（task-mx6k9iua）：成败都留点位 output/endedAt；成功落 messages（kind hook）；失败随 escalation 全文进卡', () => {
+  // 成功 pre：点位留 output/endedAt + 卡面一条 hook 结论消息；epic 自身状态不动（不制造误导性完成态）
+  const epi = HOOK_TASK({ hooks: { pre: { enabled: true, prompt: '准备', state: 'running', runId: 'run-p' } } })
+  const d = mkBoard([epi])
+  const r = core.applyHookSettle(d, 'epic', 'pre', true, '前置核验完成：C4 条件满足', 'run-p', '')
+  assert.equal(r.preDone, true)
+  assert.equal(epi.hooks.pre.state, 'done')
+  assert.equal(epi.hooks.pre.output, '前置核验完成：C4 条件满足')
+  assert.ok(epi.hooks.pre.endedAt)
+  const hm = epi.messages.filter(m => m.kind === 'hook')
+  assert.equal(hm.length, 1)
+  assert.match(hm[0].text, /✅ hooks\.pre（前置准备）完成（run run-p）/)
+  assert.match(hm[0].text, /前置核验完成：C4 条件满足/)
+  assert.equal(epi.status, 'in-progress') // pre 成功只开串行闸门，不推进 epic 状态
+  // 幂等：点位已 done 后重复结算早退（already），不再追加结论消息/不覆盖持久化
+  assert.equal(core.applyHookSettle(d, 'epic', 'pre', true, 'x', 'run-p', '').already, true)
+  assert.equal(epi.messages.filter(m => m.kind === 'hook').length, 1)
+  assert.equal(epi.hooks.pre.output, '前置核验完成：C4 条件满足')
+  // 超长输出截断到 1200（与 escalation 口径同界）：点位 output 被同界截断，不撑爆卡面
+  const epi2 = HOOK_TASK({ id: 'epic2', hooks: { pre: { enabled: true, prompt: '准备', state: 'running', runId: 'run-x' } } })
+  core.applyHookSettle(mkBoard([epi2]), 'epic2', 'pre', true, 'Z'.repeat(5000), 'run-x', '')
+  assert.equal(epi2.hooks.pre.output, 'Z'.repeat(1200))
+  // 失败：点位同样留 output/endedAt；输出随 escalation.question 全文进卡（不重复记第二条 hook 消息）
+  const epi3 = HOOK_TASK({ id: 'epic3', hooks: { pre: { enabled: true, prompt: '准备', state: 'running', runId: 'run-f' } } })
+  core.applyHookSettle(mkBoard([epi3]), 'epic3', 'pre', false, '拒绝：C4 条件不满足', 'run-f', 'hook agent 上报')
+  assert.equal(epi3.hooks.pre.state, 'failed')
+  assert.equal(epi3.hooks.pre.output, '拒绝：C4 条件不满足')
+  assert.ok(epi3.hooks.pre.endedAt)
+  assert.equal(epi3.messages.filter(m => m.kind === 'hook').length, 0, '失败结论走 escalation 消息，不重复记 hook 消息')
+  assert.match(epi3.messages[epi3.messages.length - 1].text, /拒绝：C4 条件不满足/)
+})
+
 test('buildHookPrompt: 薄框架模板（契约 + epic 上下文 + 子任务清单 + 歧义兜底）', () => {
   const epi = mkTask({
     id: 'epic', title: '史诗甲', description: '把 X 做完',
@@ -4653,6 +4686,75 @@ test('task-mvxw7hn5 touches 更新通道：schema/角色门禁/生命周期门�
   assert.match(built, /运行中任务的 touches 由 Worker 以实际覆盖面申报/)
 })
 
+// ===== 运行态 task_update 校验失败零副作用（反馈 n-mx6jxuoqx1ku，task-mx6k8xtk）：锁内全量 preflight =====
+// 事故复刻：in-progress 卡一次 task_update 误带 description=''+title=''+cwd=''+dependsOn=[]+
+// contextFiles=[]+touches=[]，返回 ok:false（touches 运行态拒写）——旧实现 title/description/cwd
+// 已先写入，而 mutateLocked 对非 null 返回（含 ok:false）一律 wt 整板落盘，description 被部分
+// 清空持久化。新约：锁内一切可失败校验（touches 生命周期/dependsOn 环检测/publish 双闸/hooks 形状）
+// 前移到任何字段写入之前（preflight），失败整单零副作用——不改 task 任何字段、不落 history/messages；
+// 成功路径写入顺序/留痕/软提示语义逐字保持。
+function snapCard(t) { return JSON.parse(JSON.stringify(t)) }
+
+test('task-mx6k8xtk 零副作用①：in-progress 误带空字段全量 update 被拒后整卡深比较不变（事故复刻·双通道）', async () => {
+  const b = mkBoard([mkTask({ id: 'w', status: 'in-progress', claimedBy: 'agent-9', claimedAt: '2026-01-01T00:00:00Z', title: '原题', description: '原描述正文', touches: ['keep/a.mjs'], context: { files: ['doc/x.md'], notes: '原笔记' } })])
+  const before = snapCard(b.tasks[0])
+  // RPC 通道复刻事故入参
+  const r = await mkRpcHandlers(b)['update-task']({ taskId: 'w', description: '', title: '', cwd: '', dependsOn: [], contextFiles: [], touches: [] })
+  assert.equal(r.ok, false)
+  assert.match(r.error, /运行中的任务 touches 由 Worker 以实际覆盖面申报——请 escalate 或由主窗口仲裁扩权；待任务落定后再修正/)
+  assert.deepEqual(b.tasks[0], before, '整卡零副作用：title/description/cwd/context/touches/history 全不变')
+  // 工具通道同口径（事故实际发生面）：同一批入参同样拒绝且零写入
+  const rTool = await mkRpcHandlers(b).__tools['task_update'].execute({ taskId: 'w', description: '', title: '', cwd: '', dependsOn: [], contextFiles: [], touches: [] })
+  assert.equal(rTool.ok, false)
+  assert.match(rTool.error, /待任务落定后再修正/)
+  assert.deepEqual(b.tasks[0], before, '工具通道拒绝后整卡仍零副作用')
+  // 后续合法 update 仍成功（preflight 不伤人工更新能力）
+  const r2 = await mkRpcHandlers(b)['update-task']({ taskId: 'w', description: '主窗口修正后的描述', priority: 'high' })
+  assert.equal(r2.ok, true)
+  assert.equal(b.tasks[0].description, '主窗口修正后的描述')
+  assert.equal(b.tasks[0].priority, 'high')
+  assert.deepEqual(b.tasks[0].touches, ['keep/a.mjs'], '合法 update 顺带不改 touches')
+})
+
+test('task-mx6k8xtk 零副作用②：verifying 同口径零副作用（运行态第二形态）', async () => {
+  const b = mkBoard([mkTask({ id: 'v', status: 'verifying', title: '验收中原题', description: '验收中描述', touches: ['keep/v.mjs'] })])
+  const before = snapCard(b.tasks[0])
+  const r = await mkRpcHandlers(b)['update-task']({ taskId: 'v', description: '', title: '', dependsOn: [], contextFiles: [], touches: ['hack/m.mjs'] })
+  assert.equal(r.ok, false)
+  assert.match(r.error, /待任务落定后再修正/)
+  assert.deepEqual(b.tasks[0], before, 'verifying 整卡零副作用')
+})
+
+test('task-mx6k8xtk 零副作用③：其余锁内失败点全量前置（dependsOn 环/publish 双闸/hooks 形状），拒绝后零写入', async () => {
+  // dependsOn 不存在依赖 + 顺带改 title → 拒绝且 title 不变
+  const b1 = mkBoard([mkTask({ id: 'p1', title: '原题', status: 'pending' })])
+  const r1 = await mkRpcHandlers(b1)['update-task']({ taskId: 'p1', title: '新题', dependsOn: ['ghost-task'] })
+  assert.equal(r1.ok, false); assert.match(r1.error, /dependency not found: ghost-task/)
+  assert.equal(b1.tasks[0].title, '原题', 'dependsOn 拒绝零副作用')
+  // publish 非 draft + 顺带改 title → 拒绝且 title 不变
+  const b2 = mkBoard([mkTask({ id: 'p2', title: '原题', status: 'pending' })])
+  const r2 = await mkRpcHandlers(b2)['update-task']({ taskId: 'p2', publish: true, title: '新题' })
+  assert.equal(r2.ok, false); assert.match(r2.error, /not a draft/)
+  assert.equal(b2.tasks[0].title, '原题', 'publish 非 draft 拒绝零副作用')
+  // Team 模式缺档草稿 publish + 顺带改 title → Team 硬闸拒绝且 title 不变
+  const b3 = mkBoard([mkTask({ id: 'p3', title: '原题', status: 'draft' })]); b3.teamMode = true
+  const r3 = await mkRpcHandlers(b3)['update-task']({ taskId: 'p3', publish: true, title: '新题' })
+  assert.equal(r3.ok, false); assert.equal(r3.error, core.TEAM_SIZE_REQUIRED_ERR)
+  assert.equal(b3.tasks[0].title, '原题', 'Team 硬闸拒绝零副作用')
+  // 同调用 size+publish 一把过（原顺序语义保留）：preflight 取「本次 size 优先」有效值
+  const b4 = mkBoard([mkTask({ id: 'p4', title: '带档发布', status: 'draft' })]); b4.teamMode = true
+  const r4 = await mkRpcHandlers(b4)['update-task']({ taskId: 'p4', publish: true, size: 'light' })
+  assert.equal(r4.ok, true); assert.equal(b4.tasks[0].status, 'pending'); assert.equal(b4.tasks[0].size, 'light')
+  // hooks 形状非法 + 顺带改 title → 拒绝且 title 不变；随后合法 hooks 更新照常成功
+  const b5 = mkBoard([mkTask({ id: 'p5', title: '原题', status: 'pending' })])
+  const r5 = await mkRpcHandlers(b5)['update-task']({ taskId: 'p5', title: '新题', hooks: { pre: { prompt: '   ' } } })
+  assert.equal(r5.ok, false); assert.match(r5.error, /prompt 不能为空/)
+  assert.equal(b5.tasks[0].title, '原题', 'hooks 拒绝零副作用')
+  const r5b = await mkRpcHandlers(b5)['update-task']({ taskId: 'p5', hooks: { pre: { prompt: '准备环境' } } })
+  assert.equal(r5b.ok, true)
+  assert.equal(b5.tasks[0].hooks.pre.prompt, '准备环境')
+})
+
 // ===== hooks 接线（host 侧）：pre 闸门 spawn / post 补 spawn / hook run 结算分派（直调 + 源码级）=====
 // poolCycle 直调 harness（带 subagents）：spawnOneShot 走真实路径，捕获 provider/label/prompt；
 // run.result 用永不落定的 Promise（本用例只验证「谁被 spawn 了、prompt 对不对」，不触发结算）。
@@ -4764,6 +4866,144 @@ test('poolCycle 接线③：老 epic（无 hooks）→ 子任务了结仍直接 
   // 老 epic 收口后进 verifying 会照常派 Verifier（既有行为未变）；对照组只有 hook-pre 一条 run
   assert.deepEqual(h.spawned.map(s => s.label).sort(), ['hook-pre:hooked', 'verifier:epic'])
   assert.equal(epi.hooks, undefined)
+})
+
+// ===== task-mx6k9iua：draft Epic pre-hook 空转根修（反馈 n-mx6ey0wmh1y1）=====
+// 根因链：poolCycle③ 对任何状态 pre=idle 都 spawn hook-pre；起跑后 recIsLive 只认 in-progress →
+// draft/pending 宿主上的 rec 被幽灵回收（hook agent 的真结论被 settled 旗整体丢弃），state 卡 running
+// 等既有 2min 死占位回收退回 idle 后再重 spawn = 每两分钟一次空转烧钱（活体实证：draft Epic
+// task-mx6cvul9 每 2min 起一次 hook-pre、run 1s incomplete 反复刷屏）。修复三面：
+// ① 调度状态门禁（只认 pending/in-progress）；② 回收口径同步（合法宿主上的 rec 是活的）；
+// ③ 结论持久化（成败都留痕，hook 不再白跑无从考证）。
+const hkTick = () => new Promise(r => setImmediate(r))
+test('task-mx6k9iua 状态门禁①：draft/resolved/cancelled/blocked Epic 的 pre=idle 多轮 poolCycle 零 spawn', async () => {
+  const mkEpi = (id, status) => HOOK_TASK({ id, title: 'E-' + id, status, hooks: { pre: { enabled: true, prompt: '准备', state: 'idle', runId: null } } })
+  const dr = mkEpi('dr', 'draft'), rs = mkEpi('rs', 'resolved'), cn = mkEpi('cn', 'cancelled'), bl = mkEpi('bl', 'blocked')
+  // 防空闲快进锚（全不可调度的板会在活跃度计数前短路，永远走不到 hook 段——真实空转板必有其它活跃卡）
+  const anchor = mkTask({ id: 'epic2', status: 'in-progress' })
+  const z1 = mkTask({ id: 'z1', parentId: 'epic2', status: 'pending' })
+  const h = mkHookDispatch(mkBoard([dr, rs, cn, bl, anchor, z1]))
+  for (let i = 0; i < 3; i++) await h.dispatch.poolCycle(FULL_SID)
+  assert.equal(h.spawned.filter(s => /^hook-pre:/.test(s.label)).length, 0, '四态一律零 hook-pre spawn（根修本体：draft 不再空转起跑）')
+  assert.equal(dr.hooks.pre.state, 'idle', 'draft Epic 状态机原地不动（不制造 idle→running→回收→idle 抖动）')
+  assert.equal(rs.hooks.pre.state, 'idle'); assert.equal(cn.hooks.pre.state, 'idle'); assert.equal(bl.hooks.pre.state, 'idle')
+  // 对照组：无关卡不受门禁影响（证明每轮都真的执行到了 hook 段，而非快进短路遮蔽）
+  assert.equal(h.spawnedContinuable.filter(s => s.label === 'worker:z1').length, 1)
+})
+
+test('task-mx6k9iua 状态门禁②：pending Epic 合法 spawn hook-pre，rec 不被幽灵回收，真结算落卡且串行闸门打开', async () => {
+  const epi = HOOK_TASK({ id: 'epic', status: 'pending', hooks: { pre: { enabled: true, prompt: '准备', state: 'idle', runId: null } } })
+  const child = mkTask({ id: 'c1', parentId: 'epic', status: 'pending' })
+  let resolveRun = null
+  const board = mkBoard([epi, child])
+  const h = mkContinuableDispatch(board, {}, {
+    subagents: {
+      list: () => ['mock'], getProvider: () => ({ inheritsParentContext: false }),
+      start: async (name, req) => { h.log.oneShot.push({ name: name, label: req.label }); return { id: 'run-hk', result: new Promise(function (res) { resolveRun = res }), dispose: async function () {} } },
+      startContinuable: async (spec) => { h.log.continuable.push({ name: spec.provider, label: spec.label }); return { childId: 'child-w', messageId: 'msg-w' } },
+    },
+  })
+  // 第一轮：只 spawn hook-pre（子任务被串行闸门拦住）——pending 是合法宿主
+  await h.dispatch.poolCycle(FULL_SID)
+  assert.deepEqual(h.log.oneShot.map(x => x.label), ['hook-pre:epic'])
+  assert.equal(epi.hooks.pre.state, 'running')
+  assert.ok(h.runs['epic'] && h.runs['epic'].role === 'hook-pre')
+  assert.equal(child.status, 'pending')
+  // 第二轮心跳（回收口径根修点）：pending 宿主上真在跑的 hook-pre rec 不被幽灵回收，也不重复 spawn
+  await h.dispatch.poolCycle(FULL_SID)
+  assert.ok(h.runs['epic'], 'pending 宿主的 hook-pre rec 是活的（旧口径只认 in-progress 会判死回收 → 结论丢失）')
+  assert.equal(h.log.oneShot.filter(x => x.label === 'hook-pre:epic').length, 1)
+  // 真 run 结算走 settleRun → settleHook → applyHookSettle：done + 结论持久化 + 闸门打开
+  resolveRun({ output: [{ type: 'text', text: '前置准备完成：环境已就绪' }], stopReason: 'completed' })
+  for (let i = 0; i < 4; i++) await hkTick()
+  assert.equal(h.runs['epic'], undefined)
+  assert.equal(epi.hooks.pre.state, 'done')
+  assert.equal(epi.status, 'pending', 'pre 完成不推进 epic 自身状态')
+  assert.equal(epi.hooks.pre.output, '前置准备完成：环境已就绪')
+  assert.ok(epi.hooks.pre.endedAt)
+  assert.equal(epi.messages[epi.messages.length - 1].kind, 'hook')
+  assert.match(epi.messages[epi.messages.length - 1].text, /✅ hooks\.pre（前置准备）完成（run run-hk）/)
+  assert.match(epi.messages[epi.messages.length - 1].text, /前置准备完成：环境已就绪/)
+  assert.ok(epi.runs.some(r => r.role === 'hook-pre' && r.outcome === 'completed'), 'run 留档关账 completed')
+  // 第三轮：串行闸门打开 → 子任务正常派发；epic 保持 pending 不再起 hook
+  await h.dispatch.poolCycle(FULL_SID)
+  assert.deepEqual(h.log.continuable.map(x => x.label), ['worker:c1'])
+  assert.equal(child.status, 'in-progress')
+  assert.equal(h.log.oneShot.filter(x => x.label === 'hook-pre:epic').length, 1)
+})
+
+test('task-mx6k9iua 状态门禁③：hook 失败 → blocked + escalation + 结论留痕，后续轮次零重 spawn（不自动循环）', async () => {
+  const epi = HOOK_TASK({ id: 'epic', status: 'pending', hooks: { pre: { enabled: true, prompt: '准备', state: 'idle', runId: null } } })
+  const child = mkTask({ id: 'c1', parentId: 'epic', status: 'pending' })
+  let resolveRun = null
+  const board = mkBoard([epi, child])
+  const h = mkContinuableDispatch(board, {}, {
+    subagents: {
+      list: () => ['mock'], getProvider: () => ({ inheritsParentContext: false }),
+      start: async (name, req) => { h.log.oneShot.push({ name: name, label: req.label }); return { id: 'run-hk', result: new Promise(function (res) { resolveRun = res }), dispose: async function () {} } },
+      startContinuable: async (spec) => { h.log.continuable.push({ name: spec.provider, label: spec.label }); return { childId: 'child-w', messageId: 'msg-w' } },
+    },
+  })
+  await h.dispatch.poolCycle(FULL_SID)
+  assert.equal(h.log.oneShot.filter(x => x.label === 'hook-pre:epic').length, 1)
+  // hook agent 拒绝并歧义上报（活体实证形态：只读核验后正确拒绝 C4）
+  resolveRun({ output: [{ type: 'text', text: '[ESCALATE] 拒绝：C4 前置条件不满足，需要裁决' }], stopReason: 'completed' })
+  for (let i = 0; i < 4; i++) await hkTick()
+  assert.equal(epi.hooks.pre.state, 'failed')
+  assert.equal(epi.status, 'blocked')
+  assert.match(epi.escalation.question, /hooks\.pre（前置准备）失败/)
+  assert.match(epi.escalation.question, /拒绝：C4 前置条件不满足/)
+  assert.equal(epi.hooks.pre.output, '[ESCALATE] 拒绝：C4 前置条件不满足，需要裁决', '失败结论同样留点位（output/endedAt）')
+  assert.ok(epi.hooks.pre.endedAt)
+  // 后续多轮心跳：状态门禁（blocked）+ 状态机（failed）双闸 → 零重 spawn、子任务零派发，等主窗口裁决
+  for (let i = 0; i < 2; i++) await h.dispatch.poolCycle(FULL_SID)
+  assert.equal(h.log.oneShot.filter(x => x.label === 'hook-pre:epic').length, 1, '失败不自动循环重跑（绝不烧钱重试）')
+  assert.deepEqual(h.log.continuable, [])
+  assert.equal(child.status, 'pending', 'failed 闸门不放行子任务')
+  assert.equal(epi.status, 'blocked')
+})
+
+test('task-mx6k9iua 状态门禁④（回收口径）：pending/in-progress 宿主的 hook-pre rec 存活；draft/resolved 宿主照旧幽灵回收', async () => {
+  const mkRunEpi = (id, status) => HOOK_TASK({ id, title: 'E-' + id, status, hooks: { pre: { enabled: true, prompt: '准备', state: 'running', runId: 'hk-' + id } } })
+  const pd = mkRunEpi('pd', 'pending'), ip = mkRunEpi('ip', 'in-progress'), dr = mkRunEpi('dr', 'draft'), rs = mkRunEpi('rs', 'resolved')
+  // 各配一张子卡：容器卡不进 worker 候选（结构性排除），子卡全被 running/idle 闸门拦住——本用例只测回收口径
+  const cp = mkTask({ id: 'cp', parentId: 'pd', status: 'pending' })
+  const ci = mkTask({ id: 'ci', parentId: 'ip', status: 'pending' })
+  const cd = mkTask({ id: 'cd', parentId: 'dr', status: 'draft' })
+  const cr = mkTask({ id: 'cr', parentId: 'rs', status: 'resolved' })
+  const h = mkContinuableDispatch(mkBoard([pd, ip, dr, rs, cp, ci, cd, cr]))
+  var now = Date.now()
+  h.runs['pd'] = { id: 'hk-pd', role: 'hook-pre', taskId: 'pd', startedAt: now, settled: false }
+  h.runs['ip'] = { id: 'hk-ip', role: 'hook-pre', taskId: 'ip', startedAt: now, settled: false }
+  h.runs['dr'] = { id: 'hk-dr', role: 'hook-pre', taskId: 'dr', startedAt: now, settled: false }
+  h.runs['rs'] = { id: 'hk-rs', role: 'hook-pre', taskId: 'rs', startedAt: now, settled: false }
+  await h.dispatch.poolCycle(FULL_SID)
+  assert.ok(h.runs['pd'], 'pending 宿主上真在跑的 hook-pre 不被幽灵回收（根修点：结论不再丢、不再空转）')
+  assert.ok(h.runs['ip'], 'in-progress 宿主行为不变（既有正确路径）')
+  assert.equal(h.runs['dr'], undefined, 'draft 宿主照旧按幽灵回收（不在可调度面，旧口径正确的那一半）')
+  assert.equal(h.runs['rs'], undefined, 'resolved 宿主照旧按幽灵回收')
+})
+
+test('task-mx6k9iua 死占位回收保留：state=running 无 rec 超 2min 退回 idle；pending 宿主当轮合法重试，draft 宿主被门禁挡住零 spawn', async () => {
+  const staleRunAt = new Date(Date.now() - 130000).toISOString()
+  const pd = HOOK_TASK({ id: 'pd', status: 'pending', hooks: { pre: { enabled: true, prompt: '准备', state: 'running', runId: 'hk-old', runAt: staleRunAt } } })
+  const cp = mkTask({ id: 'cp', parentId: 'pd', status: 'pending' })
+  const dr = HOOK_TASK({ id: 'dr', status: 'draft', hooks: { pre: { enabled: true, prompt: '准备', state: 'running', runId: 'hk-old2', runAt: staleRunAt } } })
+  const cd = mkTask({ id: 'cd', parentId: 'dr', status: 'draft' })
+  const h = mkHookDispatch(mkBoard([pd, dr, cp, cd]))
+  // 第一轮：两个死占位都被既有 2min 回收退回 idle（自愈保留）——随后③里 pending 当轮即合法重试起跑，
+  // draft 被状态门禁挡住（退回 idle 后静止，不再「回收→再 spawn」= 空转循环熄火）
+  await h.dispatch.poolCycle(FULL_SID)
+  assert.equal(pd.hooks.pre.state, 'running', 'pending 宿主回收退 idle 后当轮重新 spawn（记回 running）')
+  assert.equal(h.spawned.filter(s => s.label === 'hook-pre:pd').length, 1)
+  assert.equal(dr.hooks.pre.state, 'idle', 'draft 宿主死占位同样退回 idle（回收口径不分状态，保留既有行为）')
+  assert.equal(dr.hooks.pre.pending, true)
+  assert.equal(h.spawned.filter(s => s.label === 'hook-pre:dr').length, 0)
+  // 第二轮：running 幂等不重复 spawn；draft 持续零 spawn
+  await h.dispatch.poolCycle(FULL_SID)
+  assert.equal(h.spawned.filter(s => s.label === 'hook-pre:pd').length, 1)
+  assert.equal(h.spawned.filter(s => s.label === 'hook-pre:dr').length, 0)
+  assert.equal(dr.hooks.pre.state, 'idle')
 })
 
 // ===== 可续跑 Worker（task-muw5gnhv 卡1）：continuable 分流 / turn 结算观测 / 回退开关 =====
@@ -5849,9 +6089,14 @@ test('hooks 接线（源码级）：spawnOneShot 三态 prompt + settleRun 分�
   assert.match(settleSrc, /else if \(rec\.role === 'hook-pre' \|\| rec\.role === 'hook-post'\) await settleHook\(sid, rec, output, failed, errText\)/)
   assert.match(settleSrc, /applyHookSettle\(d, rec\.taskId, phase, !\(failed \|\| esc\), output, runId, errText\)/) // 持锁段随源码重指 settle 源
   // pre 闸门占用（state=running 即幂等占用）与 post 补 spawn（pending 标记驱动，复用 verifierRun 幂等位）
-  assert.match(dsp, /if \(hookOn\(t, 'pre'\) && t\.hooks\.pre\.state === 'idle' && !runs\[t\.id\]\) \{/)
+  // 状态门禁（task-mx6k9iua，反馈 n-mx6ey0wmh1y1）：pre spawn 只认 pending/in-progress 宿主——
+  // draft/resolved/archived/cancelled/blocked 一律不启动（draft Epic 每 2min 空转的根修点）。
+  assert.match(dsp, /if \(\(t\.status === 'pending' \|\| t\.status === 'in-progress'\) && hookOn\(t, 'pre'\) && t\.hooks\.pre\.state === 'idle' && !runs\[t\.id\]\) \{/)
   assert.match(dsp, /hookSetState\(t, 'pre', 'running', 'system', '派发前置 hook run'\)/)
   assert.match(dsp, /t\.hooks\.post\.pending && !t\.verifierRun && !runs\[t\.id\]/)
+  // recIsLive 同口径（task-mx6k9iua）：pending 宿主上真在跑的 hook-pre 是活的——旧口径只认
+  // in-progress 会把它当幽灵回收，hook agent 的真结论被 settled 旗整体丢弃 → 空转循环。
+  assert.match(settleSrc, /if \(rec\.role === 'hook-pre'\) return \(t\.status === 'pending' \|\| t\.status === 'in-progress'\) && hookOn\(t, 'pre'\) && t\.hooks\.pre\.state === 'running'/)
   // spawn 失败回收：pre 退回 idle 重试 / post 保留待跑标记
   assert.match(dsp, /sp\.role === 'hook-pre'/)
   assert.match(dsp, /t\.hooks\.pre\.state === 'running'\) \{ t\.hooks\.pre\.state = 'idle'/)
@@ -5863,6 +6108,10 @@ test('hooks 接线（源码级）：spawnOneShot 三态 prompt + settleRun 分�
   assert.match(coreSrc, /post 延迟 verifying（hooks=agent run 接线③）/)
   assert.match(coreSrc, /串行闸门语义 = 「一个 epic 的子任务在 pre hook 完成之前一张都不派」/)
   assert.match(coreSrc, /commit\/push 不进任何默认形态/)
+  // 结论持久化（task-mx6k9iua Step2）：成败都留 hooks.<phase>.output/endedAt，成功结论另落卡 messages
+  assert.match(coreSrc, /h\.output = hookOut/)
+  assert.match(coreSrc, /h\.endedAt = hookEndedAt/)
+  assert.match(coreSrc, /kind: 'hook', text: '✅ hooks\.'/)
 })
 
 test('hooks 主窗口限定（源码级）：RPC 与工具双通道门禁 + 浅校验口径唯一在 core.normalizeHooks', () => {
@@ -5874,7 +6123,9 @@ test('hooks 主窗口限定（源码级）：RPC 与工具双通道门禁 + 浅�
   assert.match(rpc, /var nHooks = null; if \(args\.hooks !== undefined\) \{ var hn = normalizeHooks\(args\.hooks\)/)
   // update-task RPC：同一门禁 + 浅合并；touches 门禁（task-mvxw7hn5）随其后插在同一锁外位置，同族角色门禁
   assert.match(rpc, /if \(args\.hooks !== undefined && hooksDenied\(actor\)\) return \{ ok: false, error: HOOKS_MAIN_ONLY \}; if \(args\.touches !== undefined && hooksDenied\(actor\)\) return \{ ok: false, error: TOUCHES_MAIN_ONLY \}; var existsFn = existsInSession\(sid\)/)
-  assert.match(rpc, /if \(args\.hooks !== undefined\) \{ var __he = applyHooks\(t, args\.hooks\)/)
+  // update-task 双通道（RPC+工具）hooks 落库：形状校验已前移 preflight（task-mx6k8xtk），写阶段只合并落卡
+  assert.equal((rpc.match(/if \(args\.hooks !== undefined\) applyHooks\(t, args\.hooks\)/g) || []).length, 2)
+  assert.equal((rpc.match(/if \(args\.hooks !== undefined\) \{ var __pfHooks = normalizeHooks\(args\.hooks\); if \(__pfHooks\.error\) return \{ ok: false, error: __pfHooks\.error \} \}/g) || []).length, 2, 'hooks 形状校验在 preflight（双通道各一处）')
   // 工具通道：两个工具的 hooks 专属门禁（在通用门禁之后，子代理拿到更准确的错误文案）
   assert.equal((rpc.match(/if \(args\.hooks !== undefined && resolveRoot\(__ra\) !== __ra\) return \{ ok: false, error: 'hooks 仅主窗口可设（子代理无 hooks 权限）' \}/g) || []).length, 2)
   // 形状校验口径唯一（normalizeHooks/mergeHooks 只在 core 定义，rpc 只解构引用）
