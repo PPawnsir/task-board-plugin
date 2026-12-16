@@ -41,6 +41,8 @@
 | **0.1.7 ~ 0.1.7-x**（含 rc） | **≥ 1.2.2（必须）** | 0.1.7 会话日志升级为 format v4：插件消息 `source.kind` 必须是生产者自有 kind。1.2.1 及更早会在**任务完成/阻塞回执**落盘时抛 `SessionFormatError: format v4 message requires a producer-owned source kind`，并连带使主窗口当前轮次失败（表现为「本轮运行失败」）；同时「跳转会话」因宿主移除 `sessions.open` 而失效（控制台 `sessionsSvc.open is not a function`），卡片活动心跳读不到 v4 日志（`session.v4.jsonl.zstd`） |
 | 0.1.5-rc.1 ~ 0.1.6 | ≤ 1.2.1 | 1.2.2 起按 0.1.7 协议编写（v4 source kind、`uiWorkspace.openSession` 跳转），旧宿主未做回归验证，建议停留 1.2.1 |
 
+> **宿主 0.3.0-rc.2 适配**：`package.json` 的 `@deepseek-ai/dsh` peer 区间追加 `^0.3.0-rc.2`，并将 `dsh.client.inject` 从已不存在的 `@deepseek-ai/dsh-client-runtime` 更新为实际提供 slots/sessions/uiWorkspace 的客户端包（`dsh-api-session-controller`、`dsh-client-ui-conversation`、`dsh-client-ui-layout`、`dsh-client-ui-renderer`、`dsh-client-ui-workspace`）。已在 0.3.0-rc.2 隔离 profile 冒烟验证：安装/启动加载通过（host 日志 `[task-board] v74 loaded`）、客户端 bundle 注入并完成注册（9 个 disposer）、`POST /dsh-agent-board` RPC 正常、未带登录 cookie 返回 401。完整 Worker/Verifier 派发链路未在真机模型上重跑。
+
 > 当前版本 **v1.9.15** 已在宿主 **0.2.2-rc.5** 实测：936 断言全绿 + 插件重载后真机 Worker→Verifier→resolved + 完成回执实际投递。① **已落定卡片不再展示活跃歧异**（`resolved/archived/cancelled` 过滤卡片红染、状态计数、自动弹详情与裁决区，历史仲裁记录保留）；② **`list-children` 真机挂起修复**（UI 直查改 `liveChildSessionsOf`，旧 `listChildren` 兼容 / rc.5 `agents.list` 直接子代理过滤；持久 `listDescendants` 只留带超时保护的 reconcile/哨兵/终止核验，禁止活体回退误判冷会话）。上一版 v1.9.14 完成子会话目录与停泊释放契约迁移。
 
 ```sh
