@@ -37,14 +37,15 @@
 
 | 宿主 DSH 版本 | 应装插件版本 | 原因 |
 | --- | --- | --- |
+| **0.3.0-rc.4 ~ 0.3.x** | **≥ 1.9.16（必须）** | peer 声明显式接受 `^0.3.0-rc.4`；逐项核对 activation/子会话目录/消息/中断/模型/事件契约，并新增 9 条 0.3 契约回归。1.9.15 及更早会因声明不含 0.3.0 而拒绝激活 |
 | **≥ 0.2.0**（含 rc） | **≥ 1.3.0（必须）** | 0.2.0 起宿主在启动/安装时强制校验 peerDependencies，区间不含 0.2.0 的包**直接拒绝激活**（路由不挂载、面板不出现）。1.3.0 声明 `^0.1.7 \|\| 0.2.0-rc.2 \|\| ^0.2.0`——注意 semver 预发布不命中宽区间，`0.2.0-rc.2` 必须显式枚举。运行时 API（subagents/systemPrompt/agents/uiWorkspace.openSession/sessions/v4 日志格式）在 0.2.0 全部兼容，已过 0.2.0-rc.2 实测（E2E 23+8 断言全绿） |
 | **0.1.7 ~ 0.1.7-x**（含 rc） | **≥ 1.2.2（必须）** | 0.1.7 会话日志升级为 format v4：插件消息 `source.kind` 必须是生产者自有 kind。1.2.1 及更早会在**任务完成/阻塞回执**落盘时抛 `SessionFormatError: format v4 message requires a producer-owned source kind`，并连带使主窗口当前轮次失败（表现为「本轮运行失败」）；同时「跳转会话」因宿主移除 `sessions.open` 而失效（控制台 `sessionsSvc.open is not a function`），卡片活动心跳读不到 v4 日志（`session.v4.jsonl.zstd`） |
 | 0.1.5-rc.1 ~ 0.1.6 | ≤ 1.2.1 | 1.2.2 起按 0.1.7 协议编写（v4 source kind、`uiWorkspace.openSession` 跳转），旧宿主未做回归验证，建议停留 1.2.1 |
 
-> 当前版本 **v1.9.15** 已在宿主 **0.2.2-rc.5** 实测：936 断言全绿 + 插件重载后真机 Worker→Verifier→resolved + 完成回执实际投递。① **已落定卡片不再展示活跃歧异**（`resolved/archived/cancelled` 过滤卡片红染、状态计数、自动弹详情与裁决区，历史仲裁记录保留）；② **`list-children` 真机挂起修复**（UI 直查改 `liveChildSessionsOf`，旧 `listChildren` 兼容 / rc.5 `agents.list` 直接子代理过滤；持久 `listDescendants` 只留带超时保护的 reconcile/哨兵/终止核验，禁止活体回退误判冷会话）。上一版 v1.9.14 完成子会话目录与停泊释放契约迁移。
+> 当前版本 **v1.9.16** 已在宿主 **0.3.0-rc.4** 实测：977 断言全绿 + 真实 Worker→Verifier→resolved + 完成回执实际投递。新增 **0.3.0 peer 兼容与 9 条宿主契约回归**；同版收口：① 计划闸支持 `a/**/*.py` 目录 glob，仲裁扩权原子登记且不再静默截断；② 任务级 `cwd/worktree` 与首写前 git 根/分支门禁；③ Verifier 空理由/占位理由驳回零落账，转补写或人工复核；④ `task_update` 校验失败整单零副作用；⑤ draft Epic 不再反复启动 pre-hook，hook 成败结论持久化；⑥ 派发后主窗口静默等回执、不主动挂起轮询。上一版 v1.9.15 修复落定卡活跃歧异与 `list-children` 真机挂起。
 
 ```sh
-dsh plugin --profile web add dsh-agent-board@latest   # 0.1.7+/0.2.x 宿主（推荐）
+dsh plugin --profile web add dsh-agent-board@latest   # 0.1.7+/0.2.x/0.3.x 宿主（推荐）
 dsh plugin --profile web add dsh-agent-board@1.2.1    # 0.1.5/0.1.6 宿主
 ```
 
