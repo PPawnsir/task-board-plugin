@@ -49,7 +49,6 @@ jobs:
             [ $i -lt 8 ] && sleep 15
           done
           echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: 发布到 npm（prepublishOnly 自动跑语法检查 + 30 例单测，挂了拒发）
         if: steps.check.outputs.skip != 'true'
