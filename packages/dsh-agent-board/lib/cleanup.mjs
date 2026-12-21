@@ -254,3 +254,316 @@ export async function runCleanup(items, opts) {
   }
   return { deleted: deletedIds.length, deletedIds: deletedIds, freedBytes: freedBytes, skipped: skipped }
 }
+
+// ===== 硬回收（task-mxwoibh7-2）：看板关联子代理的 dry-run → confirm 双阶段 =====
+// 背景（反馈 n-mxwohv77jcu3）：父会话 subagentCatalog 只追加不删，仅删子会话文件不会让 list_agents 变短。
+// 硬回收 = 物理删目标子会话目录 + projcache，再经宿主 retireCatalogChild 退役其**精确父目录边**；
+// 只有「物理删除 + 父边退役」都成功才计为完整回收（reclaimed），部分失败逐项进 failed，绝不假报。
+// 红线：preview 全程零删除 / 零退役追加；run 无 confirm 零写；旧宿主无 retireCatalogChild → preview
+// executable:false，run 在任何 rm 之前拒绝；永不调用 drainDescendants；永不读改会话日志内容（不碰压缩历史）。
+// 宿主能力全部由 opts.host 注入（本文件保持「纯函数 + node IO，不碰 ctx」）：
+//   host.agentOf(id)                      → 活体 Agent 或 undefined（父边退役要求**精确活体父 Agent**）
+//   host.listDescendants(rootId)          → [{ kind:'child', id, parentId, depth, path?, mode?, hasChildren?, activity? } | { kind:'diagnostic', ... }]
+//   host.retireCatalogChild(parent, id, { dryRun }) → { childId, dryRun, retired, retirable, reason? }
+//   host.statSession(id)                  → sessionPersistence.stat 快照（血统链 parentSession + sizeBytes）
+// 稳定跳过原因（测试与仪表盘按机器码对齐；旧四码 id-invalid/not-settled/not-archived/too-young 沿用）：
+export var HARD_SKIP_REASON_TEXT = {
+  'retirement-unsupported': '宿主不支持子代理目录退役（无 retireCatalogChild），列表不会缩短，拒绝执行',
+  'catalog-unavailable': '宿主子代理目录不可查询（无 listDescendants 或查询失败）',
+  'roots-unavailable': '会话日志根目录不可读，无法确认物理删除范围',
+  'catalog-missing': '父目录中查不到该会话（listDescendants 无此子会话行）',
+  'session-missing': '会话日志目录不存在（只剩父目录边，不做「只退役不删除」的回收）',
+  'multi-parent': '目录中出现多个父引用，无法唯一定位要退役的父边',
+  'has-descendants': '该会话自身仍有子代理目录，整目录删除会连带抹掉其子边',
+  'running': '会话仍在运行（活跃 turn / 未结算 run）',
+  'active': '会话仍活跃（活体注册表中）',
+  'pending-input': '会话仍有待处理输入',
+  'current-lineage': '属当前会话血统（当前会话自身或其祖先）',
+  'open-task': '仍有未归档任务认领该会话',
+  'open-verification': '仍有未落定的验收认领该会话',
+  'open-escalation': '仍有未裁决的歧义上报出自该会话',
+  'parent-unavailable': '父会话不是活体 Agent，无法退役父目录边',
+  'not-direct-child': '宿主判定该会话不是该父的直接子代理',
+  'not-continuable': '宿主判定该子代理不是 continuable（无法退役）',
+  'already-retired': '父目录边已退役（无待退役边）',
+  'retire-check-failed': '宿主退役预检失败（目录/会话不可读）',
+  'path-escape': '目标路径越出会话根',
+  'rm-failed': '会话目录删除失败',
+  'retire-failed': '父目录边退役失败（目录已删，列表未缩短）',
+}
+// 宿主 retireCatalogChild 的稳定 reason → 本层稳定原因（child-active 归 running）
+export var HOST_RETIRE_REASON_MAP = {
+  'child-active': 'running',
+  'pending-input': 'pending-input',
+  'not-direct-child': 'not-direct-child',
+  'not-continuable': 'not-continuable',
+  'already-retired': 'already-retired',
+}
+function hardText(reason) { return HARD_SKIP_REASON_TEXT[reason] || SKIP_REASON_TEXT[reason] || reason }
+function hostReasonToCode(reason) { return HOST_RETIRE_REASON_MAP[reason] || 'retire-check-failed' }
+
+function safeAgentOf(host, id) {
+  if (!host || typeof host.agentOf !== 'function') return undefined
+  try { return host.agentOf(String(id)) } catch (_) { return undefined }
+}
+// 活体 Agent 是否在跑：status 不是 idle 即视为运行中（缺 status 的测试桩按保守口径算运行中）
+function agentRunning(agent) { return !(agent && agent.status === 'idle') }
+function inboxPending(agent) {
+  try {
+    var ib = agent && agent.inbox
+    if (!ib) return false
+    var a = Array.isArray(ib.nextTurn) ? ib.nextTurn.length : 0
+    var b = Array.isArray(ib.nextStep) ? ib.nextStep.length : 0
+    return (a + b) > 0
+  } catch (_) { return false }
+}
+// 看板侧未落定引用：未裁决歧义（任何状态都算）/ 未归档卡的认领位 / 未落定验收位 / 手动指派
+function openRefReason(tasks, id) {
+  var list = Array.isArray(tasks) ? tasks : []
+  for (var i = 0; i < list.length; i++) {
+    var t = list[i]
+    if (!t) continue
+    if (t.escalation && String(t.escalation.by || '') === id) return 'open-escalation'
+    var open = t.status !== 'archived' && t.status !== 'resolved' && t.status !== 'cancelled'
+    if (!open) continue
+    if (String(t.claimedBy || '') === id || String(t.assignee || '') === id) return 'open-task'
+    if (String(t.verifierRun || '') === id) return 'open-verification'
+  }
+  return ''
+}
+// 当前会话血统链（sessionPersistence 持久表优先，活体 header 兜底）：自身 + 逐级 parentSession 祖先。
+// 环与异常一律截断（只读，链上任何一员都永不回收）。无持久表时退化为 [sid]。
+export async function lineageChainOf(sid, host) {
+  var chain = []
+  var seen = {}
+  var cur = String(sid || '')
+  for (var i = 0; i < 64 && cur && !seen[cur]; i++) {
+    seen[cur] = true
+    chain.push(cur)
+    var parent = ''
+    if (host && typeof host.statSession === 'function') {
+      try {
+        var snap = await host.statSession(cur)
+        var h = snap && snap.header
+        if (h && typeof h.parentSession === 'string' && h.parentSession) parent = h.parentSession
+      } catch (_) {}
+    }
+    if (!parent) {
+      var a = safeAgentOf(host, cur)
+      var hh = a && a.session && a.session.header
+      if (hh && typeof hh.parentSession === 'string' && hh.parentSession) parent = hh.parentSession
+    }
+    cur = parent
+  }
+  return chain
+}
+
+function sessionsRootReadable(p) {
+  try { return !!p && fsNode.statSync(p).isDirectory() } catch (_) { return false }
+}
+function hasId(setLike, id) {
+  if (!setLike) return false
+  if (typeof setLike.has === 'function') return setLike.has(id)
+  return Object.prototype.hasOwnProperty.call(setLike, id)
+}
+// 目标会话的目录 child 行（parentRefs 来源：parentId / path / depth）；diagnostic 行不算引用
+function childRowsOf(rows, id) {
+  var refs = []
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i]
+    if (!r || r.kind !== 'child') continue
+    if (String(r.id || r.sessionId || '') === id) refs.push(r)
+  }
+  return refs
+}
+function parentIdSetOf(rows) {
+  var s = {}
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i]
+    if (r && r.kind === 'child' && r.parentId) s[String(r.parentId)] = true
+  }
+  return s
+}
+// 单目标硬闸门（preview 与 run 复核共用前半段）：返回 { ok:true, parentRef } 或 { ok:false, reason, detail }。
+// 闸序（先硬后软，宁漏勿错删）：血统 → 未结算 run/活体 → 看板未落定引用 → 目录父引用 → 父活体 → 宿主 dryRun。
+async function hardGateOf(id, env) {
+  if (env.lineage[id]) return { ok: false, reason: 'current-lineage' }
+  if (hasId(env.activeRunIds, id)) return { ok: false, reason: 'running' }
+  var ag = safeAgentOf(env.host, id)
+  if (ag) {
+    if (agentRunning(ag)) return { ok: false, reason: 'running' }
+    if (inboxPending(ag)) return { ok: false, reason: 'pending-input' }
+    return { ok: false, reason: 'active' }
+  }
+  var open = openRefReason(env.tasks, id)
+  if (open) return { ok: false, reason: open }
+  var refs = childRowsOf(env.rows, id)
+  if (refs.length === 0) return { ok: false, reason: 'catalog-missing' }
+  if (refs.length > 1) return { ok: false, reason: 'multi-parent' }
+  var row = refs[0]
+  if (row.mode && row.mode !== 'continuable') return { ok: false, reason: 'not-continuable' }
+  if (row.hasChildren === true || env.parentIds[id]) return { ok: false, reason: 'has-descendants' }
+  var parentId = String(row.parentId || '')
+  if (!parentId) return { ok: false, reason: 'catalog-missing' }
+  var parentAgent = safeAgentOf(env.host, parentId)
+  if (!parentAgent) return { ok: false, reason: 'parent-unavailable' }
+  var res
+  try { res = await env.host.retireCatalogChild(parentAgent, id, { dryRun: true }) }
+  catch (e) { return { ok: false, reason: 'retire-check-failed', detail: String(e && e.message || e) } }
+  if (!res || res.retirable !== true) {
+    return { ok: false, reason: hostReasonToCode(res && res.reason), detail: res && res.reason ? 'host:' + res.reason : '' }
+  }
+  return { ok: true, parentRef: { parentId: parentId, path: row.path || null, depth: row.depth } }
+}
+
+// preview（dry-run）：只读盘 + 宿主 dryRun 预检，**零删除、零退役追加**。
+// 返回 { executable, blocked, blockedReason, total, totalBytes, items:[{id,taskId,role,bytes,sessionDir,projcachePath,parentRef}], skipped, byTask, host }
+//   · 聚合闸门沿用 scanDeletable：同一 id 全部 run 落定 ∧ 全部关联卡已归档且满保留期 ∧ id 合法
+//   · 宿主不可退役 / 目录不可查 / 会话根不可读 → executable:false + blocked 原因，items 恒空、候选全进 skipped
+export async function previewHardReclaim(tasks, opts) {
+  opts = opts || {}
+  var roots = opts.roots || {}
+  var sessionsRoot = roots.sessions
+  var projcacheDir = roots.projcacheDir
+  var host = opts.host || {}
+  var sid = String(opts.sid || '')
+  var statSession = opts.statSession || host.statSession
+  var list = Array.isArray(tasks) ? tasks : []
+  var titleById = {}
+  for (var ti = 0; ti < list.length; ti++) { if (list[ti] && list[ti].id) titleById[list[ti].id] = list[ti].title || list[ti].id }
+  var scan = scanDeletable(list, null, opts)
+  var base = scan.items
+  var skipped = scan.skipped.map(function (s) { return { id: s.id, taskId: s.taskId, reason: s.reason, text: s.text, phase: 'gate' } })
+  var out = {
+    executable: false, blocked: '', blockedReason: '', total: 0, totalBytes: 0, items: [], skipped: skipped, byTask: [],
+    host: { retire: typeof host.retireCatalogChild === 'function', list: typeof host.listDescendants === 'function' },
+  }
+  function blockAll(reason, detail) {
+    out.blocked = reason
+    out.blockedReason = hardText(reason) + (detail ? '：' + detail : '')
+    for (var i = 0; i < base.length; i++) skipped.push({ id: base[i].id, taskId: base[i].taskId, reason: reason, text: hardText(reason), phase: 'gate' })
+    return out
+  }
+  if (out.host.retire !== true) return blockAll('retirement-unsupported')
+  if (out.host.list !== true) return blockAll('catalog-unavailable')
+  var rows
+  try { rows = await host.listDescendants(sid) } catch (e) { return blockAll('catalog-unavailable', String(e && e.message || e)) }
+  if (!Array.isArray(rows)) return blockAll('catalog-unavailable', 'listDescendants 未返回数组')
+  if (!sessionsRootReadable(sessionsRoot)) return blockAll('roots-unavailable', String(sessionsRoot || '(未配置)'))
+  var chain = await lineageChainOf(sid, host)
+  var lineage = {}
+  for (var ci = 0; ci < chain.length; ci++) lineage[chain[ci]] = true
+  var env = { host: host, tasks: list, rows: rows, lineage: lineage, activeRunIds: opts.activeRunIds, parentIds: parentIdSetOf(rows) }
+  var dirIndex = buildSessionDirIndex(sessionsRoot)
+  var items = []
+  var totalBytes = 0
+  var byTask = {}
+  for (var i = 0; i < base.length; i++) {
+    var it = base[i]
+    var g = await hardGateOf(it.id, env)
+    if (!g.ok) {
+      var se = { id: it.id, taskId: it.taskId, reason: g.reason, text: hardText(g.reason), phase: 'gate' }
+      if (g.detail) se.detail = g.detail
+      skipped.push(se)
+      continue
+    }
+    var dir = dirIndex[it.id] || null
+    // 物理删除是完整回收的前置：目录已不存在的悬空边不做「只退役不删除」（不把无删除的退役算作回收）
+    if (!dir) { skipped.push({ id: it.id, taskId: it.taskId, reason: 'session-missing', text: hardText('session-missing'), phase: 'gate' }); continue }
+    var dirBytes = await sessionBytesOf(it.id, dir, statSession)
+    var pcPath = projcacheDir ? path.join(projcacheDir, it.id + '.json') : null
+    var pcBytes = pcPath ? fileSizeOf(pcPath) : 0
+    var bytes = dirBytes + pcBytes
+    totalBytes += bytes
+    items.push({ id: it.id, taskId: it.taskId, role: it.role, bytes: bytes, sessionDir: dir, projcachePath: (pcPath && pcBytes > 0) ? pcPath : null, parentRef: g.parentRef })
+    var bk = byTask[it.taskId] || (byTask[it.taskId] = { taskId: it.taskId, title: titleById[it.taskId] || it.taskId, count: 0, bytes: 0 })
+    bk.count++; bk.bytes += bytes
+  }
+  out.executable = true
+  out.total = items.length
+  out.totalBytes = totalBytes
+  out.items = items
+  out.byTask = Object.keys(byTask).map(function (k) { return byTask[k] })
+  return out
+}
+
+// run（confirm 执行）：逐目标「宿主 dryRun 复核 → 物理删除会话目录 + projcache → 退役精确父目录边」。
+// 永不调用 drainDescendants、永不改写任何会话日志内容（只 rm 目标子会话目录与 projcache json）。
+// 分项返回（不假报）：
+//   deleted   = 物理删除成功数（含「删了但父边没退役」的部分失败目标）
+//   retired   = 父目录边退役成功数
+//   reclaimed = 完整回收数（两者皆成，唯一可称「成功」的口径）
+//   failed    = [{ id, taskId, reason, text, deleted, retired, detail }]（rm-failed / retire-failed）
+//   skipped   = [{ id, taskId, reason, text, phase:'recheck' }]（复核未过 / 父不可用 / 路径逃逸 / 能力缺失，零写）
+export async function runHardReclaim(items, opts) {
+  opts = opts || {}
+  var roots = opts.roots || {}
+  var sessionsRoot = roots.sessions
+  var projcacheDir = roots.projcacheDir
+  var host = opts.host || {}
+  var statSession = opts.statSession || host.statSession
+  var list = Array.isArray(items) ? items : []
+  var deletedIds = []
+  var retiredIds = []
+  var reclaimedIds = []
+  var failed = []
+  var skipped = []
+  var freedBytes = 0
+  function skip(it, reason, phase, detail) {
+    var e = { id: it && it.id, taskId: it && it.taskId, reason: reason, text: hardText(reason), phase: phase || 'recheck' }
+    if (detail) e.detail = detail
+    skipped.push(e)
+  }
+  function fail(it, reason, wasDeleted, wasRetired, detail) {
+    var e = { id: it.id, taskId: it.taskId, reason: reason, text: hardText(reason), deleted: !!wasDeleted, retired: !!wasRetired }
+    if (detail) e.detail = detail
+    failed.push(e)
+  }
+  for (var i = 0; i < list.length; i++) {
+    var it = list[i] || {}
+    var id = it.id
+    // ① 能力闸（任何 rm 之前）：宿主不可退役 → 整批零写
+    if (typeof host.retireCatalogChild !== 'function' || typeof host.agentOf !== 'function') { skip(it, 'retirement-unsupported', 'gate'); continue }
+    if (!isSafeSessionId(id)) { skip(it, 'id-invalid', 'gate'); continue }
+    var ref = it.parentRef
+    if (!ref || !ref.parentId || !isSafeSessionId(String(ref.parentId))) { skip(it, 'catalog-missing', 'gate'); continue }
+    // ② 路径逃逸两道闸（删前整体校验：目录与 projcache 任一越界都不删）
+    var dir = it.sessionDir || null
+    var pcPath = it.projcachePath || null
+    if (!dir) { skip(it, 'session-missing', 'gate'); continue }
+    if (dir && !isWithin(sessionsRoot, dir)) { skip(it, 'path-escape', 'gate'); continue }
+    if (pcPath && projcacheDir && !isWithin(projcacheDir, pcPath)) { skip(it, 'path-escape', 'gate'); continue }
+    // ③ 精确活体父 Agent + 宿主 dryRun 复核（竞态防线：预览后状态变了就在这里被拦下，零写）
+    var parentAgent = safeAgentOf(host, String(ref.parentId))
+    if (!parentAgent) { skip(it, 'parent-unavailable', 'recheck'); continue }
+    var dry
+    try { dry = await host.retireCatalogChild(parentAgent, id, { dryRun: true }) }
+    catch (e) { skip(it, 'retire-check-failed', 'recheck', String(e && e.message || e)); continue }
+    if (!dry || dry.retirable !== true) { skip(it, hostReasonToCode(dry && dry.reason), 'recheck', dry && dry.reason ? 'host:' + dry.reason : ''); continue }
+    // ④ 物理删除：目标子会话目录（核心）+ projcache json（best-effort，不阻断主目标）
+    var freed = 0
+    if (dir) {
+      try {
+        var db = await sessionBytesOf(id, dir, statSession)
+        await fsNode.promises.rm(dir, { recursive: true, force: true })
+        freed += db
+      } catch (e) { fail(it, 'rm-failed', false, false, String(e && e.message || e)); continue }
+    }
+    if (pcPath && projcacheDir) {
+      try { var pb = fileSizeOf(pcPath); await fsNode.promises.rm(pcPath, { force: true }); freed += pb } catch (_) { /* projcache 删不掉不阻断主目标 */ }
+    }
+    deletedIds.push(id)
+    freedBytes += freed
+    // ⑤ 退役精确父目录边（宿主再检一次；失败即部分失败：目录已删、列表未缩短 → failed，不计 reclaimed）
+    var real
+    try { real = await host.retireCatalogChild(parentAgent, id, {}) }
+    catch (e) { fail(it, 'retire-failed', true, false, String(e && e.message || e)); continue }
+    if (!real || real.retired !== true) { fail(it, 'retire-failed', true, false, real && real.reason ? 'host:' + real.reason : ''); continue }
+    retiredIds.push(id)
+    reclaimedIds.push(id)
+  }
+  return {
+    deleted: deletedIds.length, retired: retiredIds.length, reclaimed: reclaimedIds.length, freedBytes: freedBytes,
+    deletedIds: deletedIds, retiredIds: retiredIds, reclaimedIds: reclaimedIds, failed: failed, skipped: skipped,
+  }
+}

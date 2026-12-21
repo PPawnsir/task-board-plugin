@@ -9,6 +9,10 @@
 //   · subagents.start(provider, req)            → 一次性 run（result promise 由测试驱动落定/拒绝）
 //   · subagents.startContinuable({...})         → { childId, messageId }（持久子会话，turn 结算走 emitStatus）
 //   · subagents.sendMessage / interrupt / listChildren → 记录器 + 可剧本化
+//   · subagents.listDescendants(rootId)         → 目录行（parentId/depth/path/hasChildren）——硬回收 parentRefs 来源
+//   · subagents.retireCatalogChild(parent, id, { dryRun }) → 父边退役（dryRun 只报资格零追加；语义对齐宿主契约；
+//                                                 retireCalls 留痕，setRetireFault 可注入故障）。opts.subagentHost='old'
+//                                                 时这两个方法都不存在（旧宿主：硬回收必须 executable:false + 零删除）
 //   · agents.currentInitiator()/roots()/list()/get()/isOwnedBy() → 按测试剧本返回（缺省单 root，actor=root；env.setRoots 可清空模拟休眠）
 //   · ctx.get('sessionPersistence')             → 持久会话表 stat(id)（env.persistedHeaders 可写 parentSession 模拟子会话/根会话；
 //                                                 env.persistedSizes[id]=N 可让快照带 sizeBytes——cleanup 体积主源断言用）
@@ -54,6 +58,12 @@ import { Readable } from 'node:stream'
  * @property {(list:Object[])=>void} setRoots  改写活跃 root 集（传 [] 模拟休眠根会话/重建窗口）
  * @property {Object} persistedHeaders  持久会话表 sid → { id, parentSession }（写 parentSession 模拟子会话；缺省根会话 parentSession=undefined）
  * @property {Object} persistedSizes    快照体积表 sid → sizeBytes 数字（cleanup 体积主源断言用；缺省=快照无 sizeBytes → 目录遍历回退）
+ * @property {(parentId:string, childId:string, o?:{mode?:string,label?:string,name?:string})=>void} catalogAdd  登记父目录子边（硬回收目录剧本）
+ * @property {(rootId:string)=>Object[]} catalogRows  当前 listDescendants 行（已退役边不再出现）
+ * @property {Object} catalogRetired  parentId → { childId: true } 退役追加账本
+ * @property {Array}  retireCalls     retireCatalogChild 调用留痕 { parentId, childId, dryRun }
+ * @property {Object} durablePending  休眠子持久待处理输入剧本（childId → true）
+ * @property {(fn:Function|null)=>void} setRetireFault  退役故障注入
  * @property {()=>Object} board      读当前看板文件 JSON（不存在返回 null）
  * @property {(id:string)=>Object|undefined} task  看板里按 id 取任务
  * @property {(fn:Function, label?:string, timeoutMs?:number)=>Promise<any>} waitFor  真实时间轮询直到条件为真（默认 5s 上限）
@@ -67,6 +77,8 @@ import { Readable } from 'node:stream'
  * @param {Object} [opts]
  * @param {string} [opts.sid]       会话 id（缺省自动生成，形如 session-mock-xxxx-xx——满足 isFullSessionId 结构）
  * @param {string} [opts.cwd]       root agent 的工作区路径（缺省=临时 home；sessionCwd/ownerCwd 来源）
+ * @param {'new'|'old'} [opts.subagentHost]  子代理目录能力：缺省 'new'（带 listDescendants + retireCatalogChild）；
+ *                                           'old' = 旧宿主（两个方法都不存在，硬回收必须拒绝执行）
  * @returns {MockEnv}
  */
 export function createMockCtx(opts) {
@@ -185,6 +197,73 @@ export function createMockCtx(opts) {
     listChildren: async function () { return children },
   }
 
+  // ===== 可剧本化子代理目录（硬回收 task-mxwoibh7-2）：listDescendants + retireCatalogChild =====
+  // 语义对齐宿主 dsh-subagent 契约：行带 parentId/depth/path/hasChildren；退役是**纯追加**的父边过滤（只影响
+  // 该父的这一条边，不动别的边、不动子自己的目录）；dryRun 只报资格零追加；父必须是**精确活体 Agent**
+  // （agents.get(pid) === parent，否则抛 UNAUTHORIZED）；活体子 status≠idle → child-active；inbox 有待处理
+  // 输入 → pending-input；休眠子按 durablePending 剧本判 pending-input；非直接子 / 非 continuable / 已退役各有稳定 reason。
+  // 真实宿主包入口驱动的验收在 test/cleanup-hard-reclaim.test.mjs；本桩只服务既有端到端用例与故障注入。
+  var newSubagentHost = opts.subagentHost !== 'old'
+  var catalog = {}        // parentId -> [{ id, mode, label, name }]
+  var retired = {}        // parentId -> { childId: true }
+  var durablePending = {} // childId -> true（休眠子的持久待处理输入剧本）
+  var retireCalls = []    // { parentId, childId, dryRun }
+  var retireFault = null  // function(parent, childId, options) → 抛错或返回覆盖值（故障注入）
+  function catalogEntries(parentId) {
+    var list = catalog[String(parentId)] || []
+    var gone = retired[String(parentId)] || {}
+    return list.filter(function (e) { return !gone[e.id] })
+  }
+  function joinAgentPath(parentPath, name) { if (!name) return undefined; return parentPath ? parentPath + '/' + name : name }
+  function listDescendantsRows(rootId) {
+    var out = []
+    var visited = {}
+    visited[String(rootId)] = true
+    var stack = catalogEntries(rootId).map(function (e) { return { entry: e, parentId: String(rootId), depth: 1, parentPath: '' } }).reverse()
+    while (stack.length) {
+      var pos = stack.pop()
+      var e = pos.entry
+      if (visited[e.id]) continue
+      visited[e.id] = true
+      var p = joinAgentPath(pos.parentPath, e.name)
+      var kids = e.mode === 'external' ? [] : catalogEntries(e.id)
+      var row = { id: e.id, mode: e.mode || 'continuable', label: e.label || '', kind: 'child', parentId: pos.parentId, depth: pos.depth, activity: 'inactive', hasChildren: kids.length > 0 }
+      if (e.name) row.name = e.name
+      if (p !== undefined) row.path = p
+      out.push(row)
+      for (var i = kids.length - 1; i >= 0; i--) stack.push({ entry: kids[i], parentId: e.id, depth: pos.depth + 1, parentPath: p || '' })
+    }
+    return out
+  }
+  async function retireCatalogChild(parent, childId, options) {
+    var dryRun = !!(options && options.dryRun === true)
+    var pid = String(parent && parent.id)
+    var cid = String(childId)
+    retireCalls.push({ parentId: pid, childId: cid, dryRun: dryRun })
+    if (retireFault) { var r = retireFault(parent, cid, options || {}); if (r !== undefined) return r }
+    function skip(reason) { return { childId: cid, dryRun: dryRun, retired: false, retirable: false, reason: reason } }
+    if (agents.get(pid) !== parent) { var err = new Error('subagent retirement requires the exact live parent agent'); err.name = 'SubagentError'; err.code = 'UNAUTHORIZED'; throw err }
+    if (retired[pid] && retired[pid][cid]) return skip('already-retired')
+    var entry = (catalog[pid] || []).filter(function (e) { return e.id === cid })[0]
+    if (!entry) return skip('not-direct-child')
+    if ((entry.mode || 'continuable') !== 'continuable') return skip('not-continuable')
+    var child = agents.get(cid)
+    if (child) {
+      if (child.status !== 'idle') return skip('child-active')
+      var ib = child.inbox || {}
+      var n = (Array.isArray(ib.nextTurn) ? ib.nextTurn.length : 0) + (Array.isArray(ib.nextStep) ? ib.nextStep.length : 0)
+      if (n > 0) return skip('pending-input')
+    } else if (durablePending[cid]) return skip('pending-input')
+    if (dryRun) return { childId: cid, dryRun: true, retired: false, retirable: true }
+    if (!retired[pid]) retired[pid] = {}
+    retired[pid][cid] = true
+    return { childId: cid, dryRun: false, retired: true, retirable: true }
+  }
+  if (newSubagentHost) {
+    subagents.listDescendants = async function (rootId) { return listDescendantsRows(rootId) }
+    subagents.retireCatalogChild = retireCatalogChild
+  }
+
   // ===== agents（缺省单 root；actor 可改写模拟子代理/其他会话身份）=====
   var sent = []
   var root = {
@@ -280,6 +359,20 @@ export function createMockCtx(opts) {
     setRoots: function (list) { rootsList = list || [] }, // 清空/改写活跃 root 集（模拟休眠/重建窗口）
     persistedHeaders: persistedHeaders, // 持久会话表（sid → { id, parentSession }）；写 parentSession 模拟子会话
     persistedSizes: persistedSizes, // 快照体积表（sid → sizeBytes 数字）；cleanup 体积主源断言用
+    // —— 硬回收目录剧本（task-mxwoibh7-2）——
+    catalogAdd: function (parentId, childId, o) { // 登记父目录里的一条子边（mode 缺省 continuable；name 缺省=childId）
+      o = o || {}
+      var pid = String(parentId); var cid = String(childId)
+      if (!catalog[pid]) catalog[pid] = []
+      if (!catalog[pid].some(function (e) { return e.id === cid })) {
+        catalog[pid].push({ id: cid, mode: o.mode || 'continuable', label: o.label || ('label-' + cid), name: o.name === undefined ? cid : o.name })
+      }
+    },
+    catalogRows: function (rootId) { return listDescendantsRows(rootId) }, // 当前目录行（已退役的边不再出现）
+    catalogRetired: retired, // parentId → { childId: true }（退役追加账本）
+    retireCalls: retireCalls, // { parentId, childId, dryRun } 调用留痕（dryRun 也记，证「复核走的是零追加通道」）
+    durablePending: durablePending, // 休眠子的持久待处理输入剧本（childId → true）
+    setRetireFault: function (fn) { retireFault = fn || null }, // 退役故障注入：fn(parent, childId, options) 抛错或返回覆盖值
 
     // 以真 RPC 语义调用捕获的 webServer 路由（POST /dsh-agent-board → readBody → handlers[method]）
     rpc: async function (method, args) {

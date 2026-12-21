@@ -206,7 +206,9 @@ test('路径逃逸：isWithin 拒绝桶外路径、runCleanup 拒删逃逸目标
   }
 })
 
-// ===== ⑥ RPC 端到端：cleanup-preview / cleanup-run（真实 apply + 临时 HOME，卡龄主闸口径）=====
+// ===== ⑥ RPC 端到端：cleanup-preview / cleanup-run（真实 apply + 临时 HOME，卡龄主闸 + 硬回收双阶段）=====
+// 硬回收（task-mxwoibh7-2）后「可删」还要过目录闸：目标必须在父目录里有唯一子边、父为活体、宿主 dryRun 可退役。
+// 本用例用 mock-ctx 的目录剧本（真实宿主包入口驱动的验收在 cleanup-hard-reclaim.test.mjs）。
 test('RPC cleanup-preview/run 端到端 + 留痕 + 活跃/逃逸跳过', async function () {
   var env = createMockCtx()
   plugin.apply(env.ctx)
@@ -229,28 +231,47 @@ test('RPC cleanup-preview/run 端到端 + 留痕 + 活跃/逃逸跳过', async f
         { id: 't3', title: 't3', status: 'archived', archivedAt: agedAt, runs: [{ id: '../escape', role: 'worker', outcome: 'completed' }] }
       ]
     })
+    // 父目录剧本：两个会话都是本板主会话的直接 continuable 子代理（child-active 另由活跃闸拦下）
+    env.catalogAdd(env.sid, 'child-abc')
+    env.catalogAdd(env.sid, 'child-active')
     // 活跃会话：child-active 塞进活跃树（agents.list 会返回它）→ 应被「不活跃」底闸跳过
     env.setRoots([env.root, { id: 'child-active' }])
     var pv = await env.rpc('cleanup-preview', { sessionId: env.sid })
     assert.equal(pv.ok, true)
+    assert.equal(pv.executable, true, '新宿主可执行')
     assert.equal(pv.total, 1, '只 child-abc 可删（卡龄主闸 + 三底闸全过）')
+    assert.deepEqual(pv.items[0].parentRef, { parentId: env.sid, path: 'child-abc', depth: 1 }, 'parentRefs 来自 listDescendants 的 parentId/path')
     assert.ok(pv.totalBytes >= 2600)
     var skipIds = (pv.skipped || []).map(function (s) { return s.id })
     assert.ok(skipIds.indexOf('child-active') >= 0, '活跃会话进跳过清单')
     assert.ok(skipIds.indexOf('../escape') >= 0, '路径逃逸 id 进跳过清单')
     assert.ok(fs.existsSync(sessionDir), 'preview 后会话目录仍在（零副作用）')
     assert.ok(fs.existsSync(pcPath), 'preview 后 projcache 仍在（零副作用）')
+    assert.deepEqual(env.retireCalls.map(function (c) { return c.dryRun }), [true], 'preview 只走宿主 dryRun 通道')
+    assert.deepEqual(env.catalogRetired, {}, 'preview 零退役追加')
+    assert.ok(env.catalogRows(env.sid).some(function (r) { return r.id === 'child-abc' }), 'preview 后目录边仍在')
     // run：confirm:false 拒、confirm:true 真删
     var noConfirm = await env.rpc('cleanup-run', { sessionId: env.sid })
     assert.equal(noConfirm.ok, false, '无 confirm 拒绝')
+    assert.ok(fs.existsSync(sessionDir) && fs.existsSync(pcPath), '无 confirm 零写')
     var rep = await env.rpc('cleanup-run', { sessionId: env.sid, confirm: true })
     assert.equal(rep.ok, true)
     assert.equal(rep.deleted, 1)
+    assert.equal(rep.retired, 1, '父目录边已退役')
+    assert.equal(rep.reclaimed, 1, '物理删除 + 父边退役都成 → 完整回收')
+    assert.deepEqual(rep.failed, [], '无部分失败')
     assert.ok(!fs.existsSync(sessionDir), 'run 后会话目录已删')
     assert.ok(!fs.existsSync(pcPath), 'run 后 projcache 已删')
+    assert.ok(!env.catalogRows(env.sid).some(function (r) { return r.id === 'child-abc' }), 'run 后目录不再返回该子会话（列表缩短）')
+    assert.ok(env.catalogRows(env.sid).some(function (r) { return r.id === 'child-active' }), '活跃会话的目录边保留')
+    // preview 预检 1 次 dryRun；run 重新计算清单再预检 1 次 + 执行前复核 1 次，全是 dryRun，最后一次才是真退役
+    assert.deepEqual(env.retireCalls.map(function (c) { return c.dryRun }), [true, true, true, false], 'run 先重算清单 + 复核 dryRun 再真退役')
     var board = env.board()
     assert.ok(Array.isArray(board.cleanupLog) && board.cleanupLog.length === 1, 'cleanupLog 留痕')
     assert.equal(board.cleanupLog[0].deleted, 1)
+    assert.equal(board.cleanupLog[0].retired, 1)
+    assert.equal(board.cleanupLog[0].reclaimed, 1)
+    assert.deepEqual(board.cleanupLog[0].ids, ['child-abc'], '留痕 ids 只记完整回收目标')
   } finally {
     await env.cleanup()
   }
@@ -273,17 +294,20 @@ test('RPC cleanup-preview/run：sessionPersistence.stat sizeBytes 主源经真�
     env.patchBoard(function (d) {
       d.tasks = [{ id: 't1', title: 't1', status: 'archived', archivedAt: agedAt, runs: [{ id: 'child-snap', role: 'worker', outcome: 'completed' }] }]
     })
+    env.catalogAdd(env.sid, 'child-snap') // 硬回收目录闸：父目录里有这条子边才可回收
     // 官方快照面登记：header 入持久表 + sizeBytes=88888（≠盘上 2000——体积取自快照即证主源生效）
     env.persistedHeaders['child-snap'] = { id: 'child-snap', parentSession: undefined }
     env.persistedSizes['child-snap'] = 88888
     var pv = await env.rpc('cleanup-preview', { sessionId: env.sid })
     assert.equal(pv.ok, true)
     assert.equal(pv.total, 1)
+    assert.equal(pv.executable, true)
     assert.equal(pv.totalBytes, 88888 + 600, 'preview 体积=快照 sizeBytes+projcache（目录遍历口径为 2600，不等即证主源）')
     assert.ok(fs.existsSync(sessionDir), 'preview 零副作用不动盘')
     var rep = await env.rpc('cleanup-run', { sessionId: env.sid, confirm: true })
     assert.equal(rep.ok, true)
     assert.equal(rep.deleted, 1)
+    assert.equal(rep.reclaimed, 1, '完整回收')
     assert.equal(rep.freedBytes, 88888 + 600, 'run 释放字节同走快照主源')
     assert.ok(!fs.existsSync(sessionDir), 'run 后目录真删')
     var board = env.board()

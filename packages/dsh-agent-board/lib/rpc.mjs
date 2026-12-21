@@ -13,7 +13,7 @@ import { TASK_SIZE_CONTRACT, PIPELINE_SCENE_CONTRACT, SIZE_TIER_SAMPLES, DECOMPO
 import { makeMsg } from './notify.mjs'
 import { computeHealthHints, computeRuntimeHealthHints } from './health.mjs'
 import { isFullSessionId, isRootSessionHeader, childSessionsOf, liveChildSessionsOf } from './session.mjs' // 幻影板防线 + fork/seed 判根同源口径 + 子会话目录统一源（恢复/哨兵/终止核验面，rc.5 迁移 task-mwzzub2w）+ 活体目录（UI list-children 直查面，task-mx2vny9k 挂起根修）
-import { previewCleanup, runCleanup, SKIP_REASON_TEXT } from './cleanup.mjs' // 已结算会话清理（预览+执行）
+import { previewHardReclaim, runHardReclaim } from './cleanup.mjs' // 看板关联子代理硬回收（task-mxwoibh7-2：dry-run → confirm）
 import { HUNG_SUSPECT_REARM_MS } from './hung.mjs' // 「继续观察」豁免防抖窗（与疑似阈值同值，task-mvxmxkq1）
 const { ah, isb, gsb, gpt, vt, validateDeps, classifyPipeline, cfg, claimCheck, claimApply, resolveApply, verifyApply, lateVerdictApply, verdictErr, rejectionReasonErr, lateNoticeFp, archiveApply, cancelApply, maybeAutoCloseParent, PRIO_RANK, touchesConflict, holdsFiles, boardHome, aggregateChildStats, createTaskWarnings, epicPrecheck, epicPrecheckNote, attachContextSuggestions, REJECT_REDISPATCH_HINT, tasksHash, normalizeHooks, mergeHooks, pushRejection, normalizeUserTest, draftLint, appendDispatchWarning, TASK_SIZES, opsLogLine } = core
 
@@ -113,22 +113,33 @@ export function createRpc(ctx, state, deps) {
     // 老宿主/测试桩无 sessionPersistence → statSession=null → cleanup 层回退目录遍历（双轨降级不炸）。
     var cleanupSp = ctx.get && ctx.get('sessionPersistence')
     var statSession = (cleanupSp && typeof cleanupSp.stat === 'function') ? function (id) { return cleanupSp.stat(id) } : null
-    // 不可删保护集：本板主会话自身 + 活跃树里所有会话（roots + list）——覆盖「不活跃」与「本会话血统」两闸。
-    // 「不活跃」判定维持活跃树/血统口径（task-mv39ag1e 决策留痕）：上游官方活性判据是 open(id,'write')
-    // 抛 SessionAlreadyOwnedError，但 open 'write' 不抛时即**真拿到单写所有权**（且 handle close 会 drain
-    // 落盘）——探活本身有副作用，preview 零副作用红线不允许，故不升级，维持现有活跃树判定。
-    function cleanupBlockedIds(sid) {
-      var blocked = new Set()
-      blocked.add(String(sid)) // 本板主会话自身
-      var ag = ctx.agents
-      if (ag) {
-        try {
-          // rc.5 契约迁移：agents.roots() 已移除，list() 已是「全部活体（含 root 与子代理）」超集，
-          // 原 roots()+list() 两行合并为一行 list() 即口径等价（blocked 集合语义=所有活体会话）。
-          var all = ag.list(); if (Array.isArray(all)) for (var j = 0; j < all.length; j++) blocked.add(String(all[j].id))
-        } catch (_) {}
-      }
-      return blocked
+    // 硬回收宿主适配（task-mxwoibh7-2）：能力探测 + 精确活体父 Agent + 宿主 dryRun/退役，只经 ctx.subagents/ctx.agents。
+    // 旧宿主无 retireCatalogChild → retireSupported=false：preview 报 executable:false，run 在任何 rm 之前拒绝
+    // （只删子会话文件不会让 list_agents 变短，绝不伪报列表缩短）。宿主退役要求**精确活体父 Agent**
+    // （agents.get(parent.id) === parent），故 agentOf 直接回传 ctx.agents.get 的同一对象。
+    var cleanupSubs = ctx.subagents || {}
+    var cleanupRetireOk = typeof cleanupSubs.retireCatalogChild === 'function'
+    var cleanupListOk = typeof cleanupSubs.listDescendants === 'function'
+    var cleanupHost = {
+      retireSupported: cleanupRetireOk,
+      listSupported: cleanupListOk,
+      statSession: statSession,
+      agentOf: function (id) { try { return (ctx.agents && typeof ctx.agents.get === 'function') ? ctx.agents.get(String(id)) : undefined } catch (_) { return undefined } },
+      // 能力缺失时两个调用面必须是 null（不是恒真函数）——cleanup.mjs 以 typeof 判定可否执行
+      listDescendants: cleanupListOk ? function (rootId) { return Promise.resolve().then(function () { return cleanupSubs.listDescendants.call(cleanupSubs, rootId) }) } : null,
+      retireCatalogChild: cleanupRetireOk ? function (parentAgent, childId, o) { return Promise.resolve().then(function () { return cleanupSubs.retireCatalogChild.call(cleanupSubs, parentAgent, childId, o || {}) }) } : null,
+    }
+    // 未结算 run（内存活跃表）：这些会话 id 一律不回收（预览与执行同一口径；活体/血统/未落定引用在 cleanup.mjs 硬闸门）
+    function cleanupActiveRunIds(sid) {
+      var s = {}
+      try {
+        var tbl = runsFor(sid) || {}
+        for (var k in tbl) { var rec = tbl[k]; if (rec && !rec.settled && rec.id) s[String(rec.id)] = true }
+      } catch (_) {}
+      return s
+    }
+    function cleanupViewOpts(sid, d) {
+      return { sid: sid, roots: cleanupRoots, retentionDays: cfg(d).cleanupRetentionDays, statSession: statSession, host: cleanupHost, activeRunIds: cleanupActiveRunIds(sid) }
     }
     var maybeNotify = deps.maybeNotify, notifyTaskDone = deps.notifyTaskDone
     var notifyLateReject = (typeof deps.notifyLateReject === 'function') ? deps.notifyLateReject : null // 迟到驳回 err 级通知（未接线 → 静默跳过）
@@ -1925,32 +1936,43 @@ export function createRpc(ctx, state, deps) {
       })
     })
 
-    // ===== 已结算会话清理（task-mv2131cz）：cleanup-preview / cleanup-run =====
-    // preview：dry-run，返回可删清单（N 个 / 总大小 / 按卡分组 / 跳过项与理由），只读盘估体积零副作用。
-    // run：confirm 执行真删（会话目录 + projcache json），删前再验路径逃逸；操作写 board.cleanupLog 留痕。
+    // ===== 看板关联子代理硬回收（task-mxwoibh7-2）：cleanup-preview / cleanup-run =====
+    // preview：dry-run。聚合闸门（同一 id 全部 run 落定 ∧ 全部关联卡已归档且满保留期）+ 硬闸门（当前血统 /
+    //          活跃 / 待输入 / 未落定任务·验收·歧义 / 目录父引用 / 父活体 / 宿主 dryRun），返回 parentRefs；
+    //          **零删除、零退役追加**。宿主不可退役 → executable:false + blocked 原因，items 恒空。
+    // run：confirm 才执行。先重算清单 + 宿主 dryRun 复核，再「删目标子会话目录 + projcache → 退役精确父目录边」；
+    //      仅两者皆成计 reclaimed，部分失败逐项进 failed；写 board.cleanupLog 分项留痕。
+    //      禁止 drainDescendants、禁止改写会话日志内容（不碰压缩历史）；无 confirm / 不可执行时零写。
     handle('cleanup-preview', async function (args) {
       var sid = rpcSessionId(args)
       var d = await rt(sid)
-      var view = await previewCleanup(d.tasks || [], { blockedIds: cleanupBlockedIds(sid), roots: cleanupRoots, retentionDays: cfg(d).cleanupRetentionDays, statSession: statSession })
-      var skipped = (view.skipped || []).map(function (s) { return { id: s.id, taskId: s.taskId, reason: s.reason, text: s.text || SKIP_REASON_TEXT[s.reason] || s.reason } })
-      return { ok: true, total: view.total, totalBytes: view.totalBytes, items: view.items, skipped: skipped, byTask: view.byTask }
+      var view = await previewHardReclaim(d.tasks || [], cleanupViewOpts(sid, d))
+      return { ok: true, executable: view.executable, blocked: view.blocked, blockedReason: view.blockedReason, total: view.total, totalBytes: view.totalBytes, items: view.items, skipped: view.skipped, byTask: view.byTask, host: view.host }
     })
     handle('cleanup-run', async function (args) {
       var sid = rpcSessionId(args)
-      if (args.confirm !== true) return { ok: false, error: '删除不可恢复，需 confirm:true 确认（token 账已入卡不受影响）' }
+      if (args.confirm !== true) return { ok: false, executable: false, error: '删除不可恢复，需 confirm:true 确认（token 账已入卡不受影响）', deleted: 0, retired: 0, reclaimed: 0, freedBytes: 0, failed: [], skipped: [] }
       var d = await rt(sid)
-      var view = await previewCleanup(d.tasks || [], { blockedIds: cleanupBlockedIds(sid), roots: cleanupRoots, retentionDays: cfg(d).cleanupRetentionDays, statSession: statSession })
-      if (!view.items || !view.items.length) return { ok: true, deleted: 0, freedBytes: 0, note: '无可删会话' }
-      var report = await runCleanup(view.items, { roots: cleanupRoots, statSession: statSession })
-      // 留痕：board.cleanupLog 追加一条（不逐卡写 history 防刷屏；见 README「存储清理」小节）
+      var view = await previewHardReclaim(d.tasks || [], cleanupViewOpts(sid, d))
+      // 能力闸：宿主不可退役 / 目录不可查 / 会话根不可读 → 在任何 rm 之前拒绝，零写、不留痕
+      if (!view.executable) return { ok: false, executable: false, blocked: view.blocked, error: '硬回收不可执行（' + (view.blockedReason || view.blocked) + '）：未删除任何文件，列表未缩短', deleted: 0, retired: 0, reclaimed: 0, freedBytes: 0, failed: [], skipped: view.skipped }
+      if (!view.items || !view.items.length) return { ok: true, executable: true, deleted: 0, retired: 0, reclaimed: 0, freedBytes: 0, failed: [], skipped: view.skipped, note: '无可回收会话' }
+      var report = await runHardReclaim(view.items, { roots: cleanupRoots, statSession: statSession, host: cleanupHost })
+      var allSkipped = view.skipped.concat(report.skipped)
+      // 留痕：board.cleanupLog 追加一条分项记录（deleted / retired / reclaimed / failed / skipped），不逐卡写 history 防刷屏
       await mutateLocked(sid, function (dd) {
         if (!Array.isArray(dd.cleanupLog)) dd.cleanupLog = []
-        dd.cleanupLog.push({ at: new Date().toISOString(), by: rpcActor(args), deleted: report.deleted, freedBytes: report.freedBytes, ids: report.deletedIds })
+        dd.cleanupLog.push({
+          at: new Date().toISOString(), by: rpcActor(args),
+          deleted: report.deleted, retired: report.retired, reclaimed: report.reclaimed, freedBytes: report.freedBytes,
+          ids: report.reclaimedIds, deletedIds: report.deletedIds, retiredIds: report.retiredIds,
+          failed: report.failed.map(function (f) { return { id: f.id, reason: f.reason, deleted: f.deleted, retired: f.retired } }),
+          skipped: allSkipped.map(function (s) { return { id: s.id, reason: s.reason, phase: s.phase } }),
+        })
         if (dd.cleanupLog.length > 50) dd.cleanupLog = dd.cleanupLog.slice(-50)
         return { ok: true }
       }, true)
-      var skippedText = (report.skipped || []).map(function (s) { return { id: s.id, reason: s.reason, text: SKIP_REASON_TEXT[s.reason] || s.reason } })
-      return { ok: true, deleted: report.deleted, freedBytes: report.freedBytes, deletedIds: report.deletedIds, skipped: skippedText }
+      return { ok: true, executable: true, partial: report.failed.length > 0, deleted: report.deleted, retired: report.retired, reclaimed: report.reclaimed, freedBytes: report.freedBytes, deletedIds: report.deletedIds, retiredIds: report.retiredIds, reclaimedIds: report.reclaimedIds, ids: report.reclaimedIds, failed: report.failed, skipped: allSkipped }
     })
 
     // ===== client ↔ host RPC：POST /dsh-agent-board { method, args } → JSON =====
