@@ -1713,6 +1713,92 @@ test('planGate 复发误报修复（task-mwqu6hx2）端到端：复发三样本�
   assert.ok(g2.warning.indexOf("'hosting'(no-path-shape)") >= 0, '裸词照旧 no-path-shape 理由名')
 })
 
+// ===== planGate 括号内方法名清单误报修复（task-mxwnywrk，n-mvqfiofr0kt9 2026-12-20 复发样本）=====
+// 复发形态：Worker 计划行写「path（新建：…；commit/read/readRevision/…；…）」——分号切段后括号内容
+// 失去语境，括号内斜杠分隔的方法名清单（全 ASCII、含 /、无扩展名——与真实无扩展名目录同构）逐字通过
+// 像路径判定 → 误入选 → 永远不在 touches 边界内 → 假「计划改动越界」。修法：planItemsOf 跨段累计
+// 括号深度（parenDepthDelta），「起点在前段未闭合说明括号内且本会入选」的段判 explain-context；
+// 真实无扩展名目录（无括号语境的同形态 token）、中文路径、反引号例外、glob/中段单星零回归。
+const METHOD_LIST = 'commit/read/readRevision/history/list/removeDocument/inspect/recover/listWorkspaces'
+const REPRO_LINE1 = 'src/workspace/store.js（新建：工作区存储与 CAS 原语；' + METHOD_LIST + '；数据只存 plugin store，不迁移旧 Dataset）'
+const REPRO_LINE2 = 'test/workspace/store.test.js（新建：隔离/提交/CAS/重复提交/并发/写入失败/损坏恢复/不迁移旧 Dataset 数据）'
+
+test('parsePlanFiles: 说明括号内斜杠分隔方法名清单不入选（task-mxwnywrk）——精确复刻复发样本只解析出真路径；同清单无括号语境照常入选（真实无扩展名目录保留）', () => {
+  // ① 精确复刻（n-mvqfiofr0kt9）：修复前 files 计 3——方法名清单被当 touches 外文件 → 假越界
+  assert.deepEqual(core.parsePlanFiles('计划改动：\n- ' + REPRO_LINE1 + '\n- ' + REPRO_LINE2),
+    ['src/workspace/store.js', 'test/workspace/store.test.js'])
+  // ② 同一方法名清单无括号语境（独立行）照常入选——不能「含斜杠+无扩展名」一刀切
+  assert.deepEqual(core.parsePlanFiles('计划改动：\n' + METHOD_LIST), [METHOD_LIST])
+  // ③ 真实无扩展名目录三形态照常入选（多段无扩展名 / 尾斜杠 / 中段单星）
+  assert.deepEqual(core.parsePlanFiles('计划改动：web/src/lib'), ['web/src/lib'])
+  assert.deepEqual(core.parsePlanFiles('计划改动：src/'), ['src'])
+  assert.deepEqual(core.parsePlanFiles('计划改动：web/src/features/*/api'), ['web/src/features/*/api'])
+  // ④ 括号闭全后续行恢复常规解析（语境只跨「未闭合」传递，段内自平衡零影响）
+  assert.deepEqual(core.parsePlanFiles('计划改动：lib/a.mjs（新建：x；p/q；y）\ntest/b.mjs'), ['lib/a.mjs', 'test/b.mjs'])
+  // ⑤ 半角形态同判：半角括号 + 半角分号切出的方法名清单段同样拒
+  assert.deepEqual(core.parsePlanFiles('计划改动：src/a.mjs (new: storage; ' + METHOD_LIST + '; notes)'), ['src/a.mjs'])
+  // ⑥ 全角开半角闭的混搭同样闭全（parenDepthDelta 全/半角同计）
+  assert.deepEqual(core.parsePlanFiles('计划改动：lib/a.mjs（新建：x；p/q；y)\ntest/b.mjs'), ['lib/a.mjs', 'test/b.mjs'])
+  // ⑦ 多余尾闭括号不毒化后续段（深度下限 0）
+  assert.deepEqual(core.parsePlanFiles('计划改动：a.mjs））\nlib/core.mjs'), ['a.mjs', 'lib/core.mjs'])
+  // ⑧ 中文真路径 + 括号分号切段：路径截前缀照常入选，括号内 ASCII 清单段拒
+  assert.deepEqual(core.parsePlanFiles('计划改动：原型/规则管理/控制台.html（新建：x；y/z；w）'), ['原型/规则管理/控制台.html'])
+  // ⑨ glob 计划行在括号闭全后照常入选（目录 glob 形态零回归）
+  assert.deepEqual(core.parsePlanFiles('计划改动：lib/a.mjs（新建：x；p/q；y）\nsrc/**/*.mjs'), ['lib/a.mjs', 'src/**/*.mjs'])
+})
+
+test('explainPlanFiles: 括号内方法名清单 rule 台账——explain-context 就位（raw 逐字保段、candidate 恒空）；非路径括号段照旧原拒选理由；反引号显式包裹豁免', () => {
+  // ① 复发样本段级台账：方法名清单段 raw 逐字、rule=explain-context、kept=false、decorated 为截断前快照
+  const e = core.explainPlanFiles('计划改动：\n- ' + REPRO_LINE1 + '\n- ' + REPRO_LINE2)
+  assert.deepEqual(e.files, ['src/workspace/store.js', 'test/workspace/store.test.js'])
+  const hit = e.items.find(function (it) { return it.raw === METHOD_LIST })
+  assert.ok(hit, '方法名清单段在台账中（raw 逐字保段）')
+  assert.equal(hit.rule, 'explain-context', '括号内切段带 explain-context 理由名')
+  assert.equal(hit.kept, false, '被拒不入选')
+  assert.equal(hit.candidate, '', '被拒 candidate 恒空')
+  assert.equal(hit.decorated, METHOD_LIST, 'decorated 为截断前快照（该段无截断点）')
+  // ② 非路径括号段照旧记原拒选理由（inParen 只对「本会入选」的形态生效——台账归因不漂移）
+  const e2 = core.explainPlanFiles('计划改动：lib/a.mjs（新建：x；y；z）')
+  assert.deepEqual(e2.items.map(function (it) { return it.rule }), ['ok', 'no-path-shape', 'no-path-shape'])
+  // ③ 反引号显式包裹豁免：括号续段里的反引号路径照常入选（显式路径背书，与 explainTailHit 同款豁免）
+  assert.deepEqual(core.parsePlanFiles('计划改动：\n`my docs/a b.md`（新建：说明开头\n`other dir/c d.md`）'),
+    ['my docs/a b.md', 'other dir/c d.md'])
+  // ④ 全合规路径段照旧 ok（零回归）
+  const e3 = core.explainPlanFiles('计划改动：' + REPRO_LINE1 + '\n' + REPRO_LINE2)
+  assert.equal(e3.items[0].rule, 'ok')
+  assert.equal(e3.items[0].candidate, 'src/workspace/store.js')
+})
+
+test('planGate 括号内方法名清单修复（task-mxwnywrk）端到端：精确复刻复发样本零越界零 warning；真路径越界照报；零路径分支被拒明细带 explain-context 理由名', async () => {
+  // ① 精确复刻（n-mvqfiofr0kt9：task-mxvz6bf1 计划形态）：touches 即两行真路径 → 零越界
+  //（修复前 files 计 3、方法名清单进 outside → 假「计划改动越界」警示）
+  const q = '计划改动：\n- ' + REPRO_LINE1 + '\n- ' + REPRO_LINE2
+  const touches = ['src/workspace/store.js', 'test/workspace/store.test.js']
+  assert.deepEqual(core.planOutsideTouches(touches, core.parsePlanFiles(q)), [])
+  const t1 = mkTask({ id: 'task-mxwnywrk1', status: 'in-progress', claimedBy: 'w1', touches: touches })
+  const g1 = await mkRpcHandlers(mkBoard([t1])).__tools['board_report'].execute({ taskId: 'task-mxwnywrk1', kind: 'progress', question: q })
+  assert.equal(g1.ok, true)
+  assert.deepEqual(g1.planGate, { files: 2, outside: [] }, '方法名清单不再误报越界（只解析出两行真路径）')
+  assert.equal('warning' in g1, false, '全合规零 warning（修复前为假「计划改动越界」）')
+  // ② 真路径越界照报：第二行不在 touches 内（修复不误放真越界）
+  const t2 = mkTask({ id: 'task-mxwnywrk2', status: 'in-progress', claimedBy: 'w1', touches: ['src/workspace/store.js'] })
+  const g2 = await mkRpcHandlers(mkBoard([t2])).__tools['board_report'].execute({ taskId: 'task-mxwnywrk2', kind: 'progress', question: q })
+  assert.deepEqual(g2.planGate, { files: 2, outside: ['test/workspace/store.test.js'] }, '真路径越界照报')
+  assert.match(g2.warning, /计划改动越界：test\/workspace\/store\.test\.js 不在本卡 touches 内/)
+  // ③ 零路径分支：唯一「会入选」的段是括号内方法名清单 → 空清单重报提示 + 被拒明细带 explain-context
+  //（Worker 看 reason 自纠，不必 escalate）
+  const t3 = mkTask({ id: 'task-mxwnywrk3', status: 'in-progress', claimedBy: 'w1', touches: ['src/**'] })
+  const g3 = await mkRpcHandlers(mkBoard([t3])).__tools['board_report'].execute({ taskId: 'task-mxwnywrk3', kind: 'progress', question: '计划改动：说明段（新建：方法；' + METHOD_LIST + '；备注）' })
+  assert.deepEqual(g3.planGate, { files: 0, outside: [] }, '零路径分支 planGate 形态不变')
+  assert.match(g3.warning, /计划改动清单为空——请以『计划改动：』开头、每行一个路径列出将要修改\/新建的文件后重报/, '原文案保留')
+  assert.match(g3.warning, /被拒明细：3 条/, '三段全拒（散文段/方法名清单段/尾段）')
+  assert.ok(g3.warning.indexOf("'" + METHOD_LIST + "'(explain-context)") >= 0, '方法名清单段带 explain-context 理由名')
+  // ④ 反证（红线）：同一方法名清单无括号语境时照常入选并参与边界比对——不误杀真实无扩展名目录
+  const t4 = mkTask({ id: 'task-mxwnywrk4', status: 'in-progress', claimedBy: 'w1', touches: ['src/**'] })
+  const g4 = await mkRpcHandlers(mkBoard([t4])).__tools['board_report'].execute({ taskId: 'task-mxwnywrk4', kind: 'progress', question: '计划改动：\n' + METHOD_LIST })
+  assert.deepEqual(g4.planGate, { files: 1, outside: [METHOD_LIST] }, '无括号语境同形态 token 照常入选并如实越界（不搞一刀切）')
+})
+
 test('planGate 解析诊断接入（task-mw7j4oy4）：零路径 warning 追加被拒明细；全量越界追加解析结果行；部分越界/全合规零附加', async () => {
   // ① 零路径：全部段被拒 → warning 追加被拒明细（含每段理由名）；原文案与卡消息形态不变
   const tA = mkTask({ id: 'ta', status: 'in-progress', claimedBy: 'w1', touches: ['lib/**'] })
@@ -3082,6 +3168,75 @@ test('驳回信息全量带回④：approved 路径零 rejection 消息（双通
   await new Promise(function (r) { setTimeout(r, 20) })
   assert.equal(t.status, 'resolved')
   assert.equal(t.messages.filter(m => m.kind === 'rejection').length, 0)
+})
+
+// ===== 驳回包注入截断显性化（task-mxwnyf8r，反馈 n-mxw3492sd027）=====
+// 事故实证：>2000 字的 rejection 驳回包被 buildMessages 统一 slice(0,2000) 静默截断——驳回点 2/3 的
+// 文件:行号、实际 vs 预期与复现步骤整段丢失，重派 Worker 只能重做探针。新口径：rejection 优先全量；
+// 仅超 REJECTION_PROMPT_CAP 才按行边界截断并显式标注省略字数 + task_context 入口；普通消息维持
+// 2000 字静默口径。
+test('驳回注入截断①：>2000 字的 rejection 全量进 prompt（驳回点/文件:行号/实际 vs 预期/复现步骤不丢）', () => {
+  // 事故形态复刻：关键驳回点排在 2000 字线之后（前面是复现探针输出的长垫行）
+  const checks = [
+    '- 驳回点1（lib/core.mjs:1271）：buildMessages 统一 slice(0,2000) 静默截断，无标记',
+    '- 复现探针输出垫行：' + '占'.repeat(2000),
+    '- 驳回点2（test/core.test.mjs:3014）：断言未锁「2000 字后的内容进 prompt」',
+    '- 驳回点3（lib/dispatch.mjs:1407）：续跑指令与 fresh spawn 同源截断，复现步骤一并丢',
+    '- 实际 vs 预期：实际=核对项在 2000 字处断头，预期=完整注入或显式截断标记',
+    '- 复现步骤：board_verdict rejected 带 >2000 字 checks → 看重派 Worker prompt 是否含驳回点2/3'
+  ].join('\n')
+  const t = mkTask({ id: 'rj1', status: 'pending', messages: [] })
+  assert.equal(core.pushRejection(t, '三点摘要驳回', checks, '2026-01-01T00:00:00Z', 'tester'), true)
+  const stored = t.messages.find(m => m.kind === 'rejection')
+  assert.ok(stored.text.length > 2000, '存储语义不变：t.messages 落全文（pushRejection 不截断）')
+  const p = core.buildWorkerPrompt(t, '', false)
+  assert.match(p, /\[rejection\]/)
+  for (const s of ['驳回点2（test/core.test.mjs:3014）', '驳回点3（lib/dispatch.mjs:1407）', '实际 vs 预期', '复现步骤']) {
+    assert.ok(p.includes(s), '2000 字后的驳回细节完整注入：' + s)
+  }
+  assert.ok(p.includes(stored.text), '未超安全上限 → 驳回包全文逐字进 prompt')
+  assert.ok(!p.includes('已截断'), '未超上限不出现截断标记')
+})
+
+test('驳回注入截断②：promptMessageText 判定矩阵 + 普通消息维持 2000 字静默口径', () => {
+  // 非 rejection（progress/escalation/arbitration/lesson…）：原 2000 字口径逐字保留
+  assert.equal(core.promptMessageText({ kind: 'arbitration', text: '裁'.repeat(2500) }, 't'), '裁'.repeat(2000))
+  assert.equal(core.promptMessageText({ kind: 'progress', text: '进'.repeat(1999) }, 't'), '进'.repeat(1999))
+  assert.equal(core.promptMessageText(null, 't'), '')
+  // rejection：上限内（含恰好等于上限）逐字原样
+  assert.equal(core.promptMessageText({ kind: 'rejection', text: '验收驳回 · 小包' }, 't'), '验收驳回 · 小包')
+  assert.equal(core.promptMessageText({ kind: 'rejection', text: '驳'.repeat(core.REJECTION_PROMPT_CAP) }, 't'), '驳'.repeat(core.REJECTION_PROMPT_CAP))
+  // 超上限且前半无行边界（超长单行）→ 硬切兜底 + 标记（真实省略字数 + task_context 入口）
+  const fb = core.promptMessageText({ kind: 'rejection', text: '乙'.repeat(core.REJECTION_PROMPT_CAP + 500) }, 'tfb')
+  assert.ok(fb.startsWith('乙'.repeat(core.REJECTION_PROMPT_CAP)), '无行边界时按上限硬切')
+  assert.match(fb, /…（已截断 500 字，完整核对项请用 task_context\(tfb\) 读取）$/)
+  // 端到端：buildMessages 里普通消息仍 2000 字截断
+  const t = mkTask({ id: 'rj2', messages: [{ kind: 'escalation', text: '疑'.repeat(2500), at: 'x', by: 'w1' }] })
+  const msgs = core.buildMessages(t)
+  assert.ok(msgs.includes('### [escalation]'))
+  assert.ok(msgs.includes('疑'.repeat(2000)))
+  assert.ok(!msgs.includes('疑'.repeat(2001)), '普通消息 2000 字静默截断口径不变')
+})
+
+test('驳回注入截断③：rejection 超安全上限 → 行边界截断 + 显式标记（真实省略字数 + task_context(taskId) 入口）', () => {
+  // 逐条目（行）拼超上限的驳回包：每行一条驳回点，行内无换行
+  const lines = []
+  for (let i = 1; i <= 120; i++) lines.push('- 驳回条目' + i + '（lib/core.mjs:' + (1200 + i) + '）实际 vs 预期：' + '甲'.repeat(90))
+  const t = mkTask({ id: 'rj3', status: 'pending', messages: [] })
+  core.pushRejection(t, '超长驳回', lines.join('\n'), '2026-01-01T00:00:00Z', 'tester')
+  const full = t.messages.find(m => m.kind === 'rejection').text
+  assert.ok(full.length > core.REJECTION_PROMPT_CAP, '测试样本超上限')
+  const pt = core.promptMessageText({ kind: 'rejection', text: full }, 'rj3')
+  const keptLen = pt.indexOf('\n…（已截断')
+  assert.ok(keptLen > 0, '保留段非空')
+  assert.equal(pt.slice(0, keptLen), full.slice(0, keptLen), '保留段是全文前缀')
+  assert.equal(full[keptLen], '\n', '截断点落在行（条目）边界，不切半行')
+  assert.equal(Number(pt.match(/已截断 (\d+) 字/)[1]), full.length - keptLen, '标记写的是真实省略字数')
+  // 端到端：重派 Worker prompt 带保留段 + 标记；超上限的后段条目不注入（标记不撒谎）
+  const p = core.buildWorkerPrompt(t, '', false)
+  assert.match(p, /已截断 \d+ 字，完整核对项请用 task_context\(rj3\) 读取/, '标记含 task_context(taskId) 全文入口')
+  assert.ok(p.includes('驳回条目1（lib/core.mjs:1201）'), '前段条目在位')
+  assert.ok(!p.includes('驳回条目120（lib/core.mjs:1320）'), '超上限后段不注入')
 })
 
 // ===== 空理由驳回硬门禁（task-mx4lc7ob，反馈 n-mx4c1wt8rbs0）=====

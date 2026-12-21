@@ -152,6 +152,12 @@ export var PLAN_GATE_PREFIX = '计划改动：'
 // ②含路径碎片的散文段（如「故障层复用 test/helpers/fault-provider.mjs 可变目录」）→ 整条丢弃
 //（「取路径前缀或丢弃」二选一取丢弃，断言锁死）。两类都靠「前缀必须像路径」收口，条目全空走
 // rpc.mjs 既有「未解析到路径 → 重报提示」自纠正；路径在前的混合行正常截出前缀参与比对。
+// 说明括号内切段语境（task-mxwnywrk，n-mvqfiofr0kt9 2026-12-20 复发样本）：「path（新建：…；A/B/…；
+// …）」被分号切段后，括号内以斜杠分隔的方法名清单（全 ASCII、含 /、无扩展名——与真实无扩展名目录
+// 形态同构）失去括号语境、逐字通过像路径判定 → 误入选 → 假越界。planItemsOf 跨段累计括号深度
+//（parenDepthDelta，全/半角、跳过 \( \) 转义），起点在未闭合括号内且本会入选的段判说明文本
+//（EXPLAIN_CONTEXT）；段内自平衡括号（「path（注释）」整段一行）不受影响，无括号语境的同形态段
+//（真实无扩展名目录）照常入选——不搞「含斜杠+无扩展名」一刀切。
 // 返回 null = 非计划闸口上报（普通进展）；返回数组 = 计划清单（空数组 = 有前缀但没解析到路径）。
 // 「计划改动：」前缀识别 + 路径清单解析——壳（task-mw7j45lk：旧 61 行七重职责单体拆为「壳 + parsePlanItem
 // 流水线」，行为逐字等价、测试「解析 golden 等价基线」锁死）：前缀 → 分隔切分 → 逐条过流水线 → 取 kept
@@ -166,15 +172,36 @@ export function parsePlanFiles(question) {
   }
   return out
 }
+// 跨段说明括号深度（task-mxwnywrk，n-mvqfiofr0kt9 2026-12-20 复发样本）：分号/顿号/逗号切段把
+// 「path（新建：…；commit/read/…；…）」的说明括号内容拆成独立段，括号语境随切分丢失——括号内以
+// 斜杠分隔的方法名清单（全 ASCII、含 /、无扩展名）逐字通过像路径判定 → 误入选 → 假越界。本函数逐段
+// 累计全角/半角括号净深度（反斜杠转义的 \( \) 是正则残片转义、非分组符，跳过不计），planItemsOf 据此
+// 标记「本段起点落在前段未闭合括号内」的段；段内自平衡（「path（注释）」整段一行）深度归零、后续段
+// 不受影响——只有跨段未闭合才传递语境。深度下限 0：多个尾闭括号（…））不再把深度打成负数毒化后续段。
+function parenDepthDelta(s) {
+  var d = 0
+  for (var i = 0; i < s.length; i++) {
+    var ch = s.charAt(i)
+    if (ch === '\\') { i++; continue }
+    if (ch === '（' || ch === '(') d++
+    else if (ch === '）' || ch === ')') d--
+  }
+  return d
+}
 // 壳共用中间态（task-mw7j4oy4）：前缀识别 → 分隔切分 → 逐段过流水线得 Item 台账（保序、不去重——
-// 诊断语义要看到每一段的判定，去重只在上层壳的 files 侧做）。返回 null = 非闸口上报（普通进展）。
+// 诊断语义要看到每一段的判定，去重只在上层壳的 files 侧做）。task-mxwnywrk：切分后跨段累计说明括号
+// 深度（parenDepthDelta），「起点在前段未闭合括号内」的段带语境标记进流水线（见 looksLikePathRule
+// 新分支）。返回 null = 非闸口上报（普通进展）。
 function planItemsOf(question) {
   var q = String(question == null ? '' : question).trim()
   var m = /^计划改动[：:]/.exec(q)
   if (!m) return null
   var parts = q.slice(m[0].length).split(/[\n,，;；、]+/)
-  var items = []
-  for (var i = 0; i < parts.length; i++) items.push(parsePlanItem(parts[i]))
+  var items = [], depth = 0
+  for (var i = 0; i < parts.length; i++) {
+    items.push(parsePlanItem(parts[i], depth > 0))
+    depth = Math.max(0, depth + parenDepthDelta(parts[i]))
+  }
   return items
 }
 // 解析诊断导出（task-mw7j4oy4，只加可观测性、零行为变更）：与 parsePlanFiles 同签名、共用同一条流水线
@@ -291,7 +318,8 @@ function explainTailHit(fragSrc, v) {
 //   cjk-no-ext     = 含 CJK、无 ASCII 扩展名、有分隔符（中文散文片的「像路径」形态）
 //   no-path-shape  = 无任何路径特征（ASCII 无分隔符无扩展名，或 CJK 无扩展名也无分隔符的纯散文词）
 //   underscore-ident = 下划线开头的标识符（Python 方法名清单；含 '/' 也拒——task-mwqu6hx2 复发样本①）
-//   explain-context  = 说明语境文本（路径后紧跟 例外登记/登记/备注 复合说明词——task-mwqu6hx2 复发样本②）
+//   explain-context  = 说明语境文本（路径后紧跟 例外登记/登记/备注 复合说明词——task-mwqu6hx2 复发样本②；
+//                      前段未闭合说明括号内的切段——task-mxwnywrk，n-mvqfiofr0kt9 2026-12-20 复发样本）
 //（两新值随 task-mwqu6hx2 增分支新增；rpc.mjs 闸口文案只引用 items[].rule 动态渲染，零接线改动）
 var REJECT_RULES = {
   OK: 'ok',
@@ -309,7 +337,11 @@ var REJECT_RULES = {
 // task-mwqu6hx2 增两分支（复发样本①②）：v 以 '_' 开头 → UNDERSCORE_IDENT（frag 之后、先于既有形态
 // 分支——方法名/私有标识符优先归因）；走到 OK 前先过说明语境尾巴（explainTailHit）——只对本会入选
 // 的路径形态生效（非路径 token 照旧记原拒选理由，台账归因不漂移），命中 → EXPLAIN_CONTEXT。
-function looksLikePathRule(v, fragSrc) {
+// task-mxwnywrk 增一分支（n-mvqfiofr0kt9 2026-12-20 复发样本）：第三参 inExplainParen = 本段起点落在
+// 前段未闭合说明括号内（parenDepthDelta 跨段深度追踪；反引号显式包裹豁免由 parsePlanItem 合成后传入）
+// → EXPLAIN_CONTEXT——括号内切段失去语境的斜杠分隔方法名清单不再入选。无括号语境的同形态 token
+//（真实无扩展名目录）照旧 OK：不能「含斜杠+无扩展名」一刀切，括号语境是唯一判别式。
+function looksLikePathRule(v, fragSrc, inExplainParen) {
   var cjk = /[\u4e00-\u9fff\uff00-\uffef]/.test(v)
   var frag = /^\//.test(fragSrc) && /[()\\]/.test(fragSrc.slice(1))
   var hasExt = /\.[a-z0-9]{1,6}$/i.test(v)
@@ -318,6 +350,10 @@ function looksLikePathRule(v, fragSrc) {
   if (cjk && !hasExt) return /[\/\\]/.test(v) ? REJECT_RULES.CJK_NO_EXT : REJECT_RULES.NO_PATH_SHAPE
   if (!cjk && !hasExt && !/[\/\\]/.test(v)) return REJECT_RULES.NO_PATH_SHAPE
   if (explainTailHit(fragSrc, v)) return REJECT_RULES.EXPLAIN_CONTEXT
+  // 说明括号内切段（task-mxwnywrk）：括号内斜杠分隔的方法名清单失去语境后被误判路径——本段起点在
+  // 前段未闭合括号内（调用侧已合成反引号显式包裹豁免）且本会入选 → 整段判说明文本；非路径 token 在
+  // 上方分支照旧记原拒选理由（台账归因不漂移）。
+  if (inExplainParen) return REJECT_RULES.EXPLAIN_CONTEXT
   return REJECT_RULES.OK
 }
 // 单条解析流水线（旧实现循环体 L98-148 逐字提出）：顺序——列表符/圈号/序号剥离（stripDecor，幂等）
@@ -329,15 +365,17 @@ function looksLikePathRule(v, fragSrc) {
 // 一处残片哨兵证据就错——重构收拢到流水线此处一地，消除该隐患。task-mw7j4oy4：返回改为 Item 台账
 //（kept=true 时 candidate 为归一路径；被拒 kept=false、rule 记拒选理由——旧「空串=被拒」语义由 kept
 // 表达，归一后空串同判被拒〔normTouch('./')==='' 旧实现回传空串被壳跳过，kept 语义逐字等价〕；壳对
-// kept 项去重跳过，拒选标注零行为变更）。
-function parsePlanItem(raw) {
+// kept 项去重跳过，拒选标注零行为变更）。task-mxwnywrk：增第二参 inExplainParen（planItemsOf 括号
+// 深度追踪传入）；反引号显式包裹（quoted）是 Worker 对「这条真是路径」的显式背书，豁免说明括号语境
+//（与 explainTailHit 引号分支同款豁免），合成后作 looksLikePathRule 第三参。
+function parsePlanItem(raw, inExplainParen) {
   var v = stripDecor(raw.trim())
   var fragSrc = v
   var quoted = extractQuoted(v)
   if (quoted !== null) { v = quoted; fragSrc = v } else { v = truncateAtDelim(v) }
   v = v.replace(/^`+|`+$/g, '').trim()
   if (!v) return { raw: raw, decorated: fragSrc, candidate: '', kept: false, rule: REJECT_RULES.EMPTY }
-  var rule = looksLikePathRule(v, fragSrc)
+  var rule = looksLikePathRule(v, fragSrc, inExplainParen && quoted === null)
   if (rule !== REJECT_RULES.OK) return { raw: raw, decorated: fragSrc, candidate: '', kept: false, rule: rule }
   var cand = normTouch(v)
   if (!cand) return { raw: raw, decorated: fragSrc, candidate: '', kept: false, rule: REJECT_RULES.EMPTY }
@@ -1157,7 +1195,8 @@ export function pushLesson(t, text, at, by) {
 // checks（逐条核对证据 = 真正可执行的驳回细节）整段丢弃；手动驳回 comment 可为空、且不写
 // t.verification → 重派 Worker 只拿到一句被截断的「rejected」，无从据此返工。
 // 修法（零新通道）：三条驳回路径统一往 t.messages 追一条 kind='rejection' 的完整驳回包，
-// buildMessages 会把 t.messages 全量拼进 Worker prompt（每条 2000 字，远超 history 的 300 字）。
+// buildMessages 会把 t.messages 全量拼进 Worker prompt（rejection 驳回包按 promptMessageText 新口径
+// 优先全量、仅超安全上限才显式截断；普通消息每条 2000 字，仍远超 history 的 300 字）。
 // history 保持现状不动——它是审计轨，不是执行载荷。
 // 文本口径：有 summary/checks 时「验收驳回 · <summary>」+「核对项：<checks>」；两者皆空（手动驳回
 // 未填原因）时给一句可执行的兜底，而不是留一条空消息。
@@ -1266,9 +1305,27 @@ export function lateVerdictApply(t, verdict, summary, checks, userTest, at, by, 
 export var LESSON_RECALL_HINT = '开工前如环境装有笔记/记忆类工具（如 note_search），先检索相关历史教训再动手。'
 // 过程记录注入：驳回/裁决/干预 history + messages（裁决答案/干预指令/歧义原文）是系统管理的，必须带给子代理
 export function histNotes(t) { return (t.history || []).filter(function (h) { return h.note && (/歧义|裁决|驳回|干预|rejected/i.test(h.note)) }).map(function (h) { return '- [' + h.timestamp + '] ' + String(h.note).slice(0, 300) }).join('\n') }
+// ===== 驳回包注入截断显性化（task-mxwnyf8r，反馈 n-mxw3492sd027）=====
+// 事故实证：驳回重派时 kind='rejection' 的完整驳回包被下方 buildMessages 的统一 slice(0,2000) 静默
+// 截断——task-mxvz73ir 的驳回点 2/3（文件:行号 + 复现步骤）整段丢失、无任何截断标记与全文入口，
+// 重派 Worker 只能凭三点摘要自行重做复现探针。驳回包是返工的执行载荷，与摘要级消息分口径：
+//   - 普通消息（progress/escalation/arbitration/lesson…）维持 2000 字静默截断（与 rpc 上报侧同档）；
+//   - rejection 优先全量注入；仅当超过 REJECTION_PROMPT_CAP 安全上限才按条目（行）边界截断，并
+//     显式标注真实省略字数 + task_context(taskId) 全文入口——截断必须看得见，不许再静默。
+export var REJECTION_PROMPT_CAP = 8000
+export function promptMessageText(m, taskId) {
+  var text = String((m && m.text) || '')
+  if (!m || m.kind !== 'rejection') return text.slice(0, 2000)
+  if (text.length <= REJECTION_PROMPT_CAP) return text
+  var cut = text.lastIndexOf('\n', REJECTION_PROMPT_CAP) // 行（条目）边界：不把驳回点切成半句
+  if (cut < Math.floor(REJECTION_PROMPT_CAP / 2)) cut = REJECTION_PROMPT_CAP // 前半无行边界（超长单行）→ 硬切兜底
+  var kept = text.slice(0, cut)
+  var entry = taskId ? ('task_context(' + String(taskId) + ')') : 'task_context'
+  return kept + '\n…（已截断 ' + (text.length - kept.length) + ' 字，完整核对项请用 ' + entry + ' 读取）'
+}
 export function buildMessages(t) {
   if (!Array.isArray(t.messages) || t.messages.length === 0) return ''
-  return t.messages.map(function (m) { return '### [' + (m.kind || 'note') + '] (' + (m.at || '') + ' by ' + (m.by || '') + ')\n' + String(m.text || '').slice(0, 2000) }).join('\n\n')
+  return t.messages.map(function (m) { return '### [' + (m.kind || 'note') + '] (' + (m.at || '') + ' by ' + (m.by || '') + ')\n' + promptMessageText(m, t && t.id) }).join('\n\n')
 }
 // 主窗口预研上下文段（瘦身分离形态，task-muvjs392）：**笔记全文 + 文件清单**，
 // 由 host 组装后传入（core 保持纯函数不碰 IO）。文件内容本体不进 prompt——由 Worker 用 read 工具

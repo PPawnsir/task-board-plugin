@@ -234,6 +234,34 @@ test('⑤ userTest 补挂：迟到结论带 userTest → 补挂 t.verification.u
   assert.equal(t2.verification, undefined)
 })
 
+// ===== 驳回包注入截断显性化（task-mxwnyf8r，反馈 n-mxw3492sd027）：board_verdict 工具通道端到端 =====
+test('⑥ board_verdict 驳回 >2000 字 checks → 重派 Worker prompt 保留 2000 字后的驳回细节（不静默截断）', async () => {
+  const board = mkBoard([mkTask({ id: 'w9', status: 'verifying' })])
+  const h = mkRpcHarness(board, {})
+  // 事故形态复刻：核对项前段是长复现输出，关键驳回点（文件:行号/实际 vs 预期/复现步骤）排在 2000 字后
+  const checks = [
+    '## 核对项（独立复跑实录）',
+    '- 复现输出垫行：' + '占'.repeat(2100),
+    '- 驳回点2（test/verify-timing.test.mjs:190）：Worker 消息行为未锁 2000 字后内容',
+    '- 驳回点3（lib/core.mjs:1269）：实际 vs 预期——实际=核对项 2000 字断头，预期=完整注入',
+    '- 复现步骤：rejected 重派后看 buildWorkerPrompt 是否含驳回点2/3 与复现步骤'
+  ].join('\n')
+  const r = await h.__tools['board_verdict'].execute({ taskId: 'w9', verdict: 'rejected', summary: '核对项被静默截断', checks: checks }, {})
+  assert.equal(r.ok, true)
+  const t = board.tasks[0]
+  assert.equal(t.status, 'pending', '驳回重派（rejectCount=1 < 3）')
+  const rej = t.messages.filter(m => m.kind === 'rejection')
+  assert.equal(rej.length, 1)
+  assert.ok(rej[0].text.length > 2000, '存储语义不变：驳包全文落 t.messages')
+  const p = core.buildWorkerPrompt(t, '', false)
+  assert.match(p, /\[rejection\]/)
+  assert.ok(p.includes('驳回点2（test/verify-timing.test.mjs:190）'), '2000 字后的驳回点带文件:行号进 prompt')
+  assert.ok(p.includes('驳回点3（lib/core.mjs:1269）'), '文件:行号不丢')
+  assert.ok(p.includes('实际 vs 预期'), '实际 vs 预期对比不丢')
+  assert.ok(p.includes('复现步骤：rejected 重派后'), '复现步骤不丢')
+  assert.ok(!p.includes('已截断'), '未超安全上限 → 全量注入、无截断标记')
+})
+
 // ===== ③④ 迟到 verdict 落账（文本通道 settleVerifier）=====
 test('③④ settleVerifier 迟到：主窗口抢批 resolved 后 Verifier 迟到 REJECTED → 落 lateVerdict + 通知 + healthHint', async () => {
   const t = mkTask({ id: 's1', status: 'verifying' })
